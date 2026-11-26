@@ -1,0 +1,17 @@
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+__pycache__/
+*.py[cod]
+
+# Operator state: c2_ips.json holds the addresses of your own C2 servers and
+# must never end up in a public repository.
+c2_ips.json
+
+# Partially downloaded peer rosters.
+shared_bots/*.part
+
+# Local uncommitted overrides.
+magnet_links.txt
