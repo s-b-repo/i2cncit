@@ -18,7 +18,6 @@ def tearDownModule():
     _ROOT_TMP.cleanup()
 
 
-
 def write(name: str, payload) -> Path:
     path = ROOT / name
     path.write_text(

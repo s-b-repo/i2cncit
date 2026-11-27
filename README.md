@@ -19,7 +19,7 @@
 | `gui.py` | Local operator GUI launcher (`python3 gui.py`) |
 | `examplebotforvictim.py` | Reference agent |
 | `Dockerfile`, `docker-compose.yml`, `.env.example`, `docs/DEPLOY.md` | containerised deployment |
-| `tests/` | 298 unit tests |
+| `tests/` | 306 unit tests |
 
 Every C2 server can **share its bot roster with other C2 servers** by
 publishing a `.txt` file through I2P's `i2psnark` and handing out the magnet
@@ -92,7 +92,8 @@ generate a new one and update the agents.
 A worked example with curl equivalents lives in
 [`docs/EXAMPLES.md`](docs/EXAMPLES.md). To run it as a container — which is
 the recommended way to run anything longer than an afternoon — see
-[`docs/DEPLOY.md`](docs/DEPLOY.md).
+[`docs/DEPLOY.md`](docs/DEPLOY.md), and
+[`docs/AUDIT.md`](docs/AUDIT.md) for the findings from the last security review.
 
 ---
 
@@ -457,7 +458,7 @@ Two hot paths got measurably cheaper, and neither changes who gets contacted:
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 298 tests, no sockets needed
+python3 -m unittest discover -s tests -v     # 306 tests, no sockets needed
 ruff check .                                 # lint
 ```
 
@@ -465,8 +466,10 @@ The suite covers settings validation, identifier/command/address policy, the
 outbound-URL policy including `.i2p` routing, roster and command store caching,
 scope enforcement, the audit trail, auth on every endpoint, rate limiting,
 retry behaviour, the GUI's view model, the dashboard's login/session/CSRF, the
-key manager and both rotation paths, account lockout, 2FA and API tokens, and
-the federated board's signatures, proof of work and peer gate.
+key manager and both rotation paths, account lockout, 2FA (including single-use
+codes) and API token revoke/expiry, and the federated board's signatures,
+proof of work and peer gate. See [`docs/AUDIT.md`](docs/AUDIT.md) for what the
+last review found and what is still open.
 
 ---
 

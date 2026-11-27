@@ -279,7 +279,30 @@ def create_app(
             bot_id = normalize_identifier(botid, "botid")
         except ValidationError as exc:
             return jsonify({"error": str(exc)}), 400
+
+        # A per-bot command is scoped like everything else: without this, any
+        # authenticated caller could read the command queued for a host outside
+        # the engagement, which turns /getcmd into an out-of-scope data source.
+        # The broadcast queue stays available to any bot, because it is meant to
+        # reach every bot that polls.
         cmd, owner, seq = services.commands.lookup(bot_id, BROADCAST_KEY)
+        if owner == bot_id and services.scope.decide(bot_id).denied:
+            record(
+                "getcmd_denied",
+                target=bot_id,
+                allowed=False,
+                result="out of scope",
+                detail=services.scope.decide(bot_id).reason,
+            )
+            return (
+                jsonify(
+                    {
+                        "error": "bot out of engagement scope",
+                        "reason": services.scope.decide(bot_id).reason,
+                    }
+                ),
+                403,
+            )
         return jsonify(
             {"botid": bot_id, "cmd": cmd, "owner": owner, "id": f"{owner}:{seq}"}
         )
@@ -709,10 +732,23 @@ def sync_loop(services: Services) -> None:
 def log_startup(services: Services) -> None:
     settings = services.settings
     LOG.info("Operator: %s", settings.operator)
+    # Say what the real posture is: with no shared token *and* no accounts the
+    # API is open, but with accounts it is not, and a start-up log claiming
+    # "unauthenticated" in that case is misleading.
     if services.settings.auth_enabled:
         LOG.info("C2_TOKEN configured: control endpoints require authentication.")
+    elif services.store is not None:
+        LOG.warning(
+            "C2_TOKEN is not set, but operator accounts exist: control endpoints "
+            "require an operator API token or a dashboard session. Set C2_TOKEN "
+            "only if you want a shared root credential."
+        )
     else:
-        LOG.warning("C2_TOKEN is not set: control endpoints are unauthenticated.")
+        LOG.warning(
+            "No C2_TOKEN and no operator accounts: control endpoints are "
+            "unauthenticated and the API is open. Set C2_TOKEN, or create an "
+            "operator, before exposing this server."
+        )
     if not services.scope.loaded():
         LOG.warning("Engagement scope not loaded: %s", services.scope.error)
         if services.settings.scope_required:

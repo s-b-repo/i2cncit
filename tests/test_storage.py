@@ -19,7 +19,6 @@ def tearDownModule():
     _ROOT_TMP.cleanup()
 
 
-
 def roster(tmp: Path | None = None) -> RosterStore:
     base = tmp or ROOT
     store = RosterStore(

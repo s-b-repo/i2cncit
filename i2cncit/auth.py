@@ -67,14 +67,27 @@ def supplied_token() -> str:
     return request.headers.get(ALT_TOKEN_HEADER, "").strip()
 
 
+def shared_token_active() -> bool:
+    """True when the shared ``C2_TOKEN`` is usable as a credential.
+
+    An empty shared token is not a credential. With **no** operator store that
+    means auth is off, which is documented and warned about at start-up. With an
+    operator store it must not let everything through: the operators are the
+    credentials then, and whatever they grant belongs to them, not to whoever
+    typed nothing. This is the difference between "no login configured" and
+    "unauthenticated C2 sitting next to a full account database".
+    """
+    return bool(_AUTH_TOKEN) or _OPERATOR_STORE is None
+
+
 def matches(token: str, presented: str) -> bool:
     """Constant-time comparison of a presented value against ``token``.
 
-    With no token configured, auth is off and anything passes — documented, and
-    warned about on start-up.
+    An empty ``token`` only passes when auth is genuinely off; see
+    :func:`shared_token_active`.
     """
     if not token:
-        return True
+        return shared_token_active()
     if not presented:
         return False
     return hmac.compare_digest(_digest(presented), _digest(token))
@@ -196,8 +209,11 @@ def resolve() -> AuthContext:
     """
     token = _AUTH_TOKEN
 
-    # 1. The configured shared token.
-    if check_token(token):
+    # 1. The configured shared token. With no shared token *and* no operator
+    #    store, auth is simply off and everything is allowed through.
+    if not _OPERATOR_STORE:
+        return AuthContext(method="shared_token", role="admin")
+    if token and check_token(token):
         return AuthContext(method="shared_token", role="admin")
 
     # 2. A per-operator API token.

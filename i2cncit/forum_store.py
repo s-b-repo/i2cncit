@@ -303,16 +303,16 @@ class ForumStore:
             raise ForumStoreError(
                 "peer address must be a bare host[:port] or a .i2p destination"
             )
-        if cleaned.endswith((".i2p", ".b32.i2p")):
-            host, port = split_host_port(cleaned)
-            if not host or port != 80:
+        host, _port = split_host_port(cleaned)
+        if not host:
+            raise ForumStoreError("peer address has no host")
+        if host.endswith((".i2p", ".b32.i2p")):
+            # An I2P destination is resolved inside I2P, so a port on it is
+            # meaningless and would be dialled on the clearnet.
+            if cleaned != host:
                 raise ForumStoreError("an I2P destination carries no port")
-        else:
-            host, port = split_host_port(cleaned)
-            if not host or port is None or not HOST_RE.match(host):
-                raise ForumStoreError(
-                    "peer must be a host[:port] or a .i2p destination"
-                )
+        elif not HOST_RE.match(host):
+            raise ForumStoreError("peer must be a host[:port] or a .i2p destination")
         with self.db.transaction() as conn:
             conn.execute(
                 "INSERT INTO forum_peers (address, label, boards, accepted_authors,"
@@ -364,11 +364,24 @@ class ForumStore:
     ) -> dict[str, Any]:
         """Validate and store posts from one peer.
 
-        Only posts the peer is *authorised to send* are accepted: boards it
-        serves, and authors either on the follow list or explicitly listed for
-        that peer. Everything else is counted and refused, which is why a rogue
-        peer cannot push junk into a board you follow.
+        Two gates, both here so they hold whatever the caller does:
+
+        * the peer must be one that was added. An address that is not in the
+          peer table is not a peer, however much it says so;
+        * only posts the peer is *authorised to send* are accepted — boards it
+          serves, and authors either on the follow list or explicitly listed
+          for that peer.
+
+        Everything else is counted and refused, which is why a rogue peer
+        cannot push junk into a board you follow.
         """
+        registered = self.get_peer(str(peer.get("address", "")))
+        if registered is None:
+            return {
+                "accepted": [],
+                "refused": [{"reason": "peer is not registered"} for _ in incoming],
+            }
+        peer = registered
         accepted: list[dict] = []
         refused: list[dict] = []
         allowed_boards = {

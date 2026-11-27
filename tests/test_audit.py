@@ -17,7 +17,6 @@ def tearDownModule():
     _ROOT_TMP.cleanup()
 
 
-
 class AuditLogTests(unittest.TestCase):
     def setUp(self) -> None:
         self.path = ROOT / f"audit-{self.id().rsplit('.', 1)[-1]}.log"

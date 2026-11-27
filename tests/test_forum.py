@@ -255,7 +255,8 @@ class FederationGateTests(unittest.TestCase):
         self.stranger, self.stranger_secret = forum_mod.generate_identity()
         self.store.add_follow(self.address)
         self.store.add_follow(self.followed)
-        self.peer = {"address": "127.0.0.1:9999", "boards": "", "accepted_authors": ""}
+        self.store.add_peer("127.0.0.1:9999")
+        self.peer = self.store.get_peer("127.0.0.1:9999")
 
     def tearDown(self) -> None:
         self.db.close()
@@ -282,6 +283,8 @@ class FederationGateTests(unittest.TestCase):
 
     def test_a_board_the_peer_does_not_serve_is_refused(self) -> None:
         peer = dict(self.peer, boards="eng-1")
+        self.store.add_peer(peer["address"], boards="eng-1")
+        peer = self.store.get_peer(peer["address"])
         result = self.store.ingest(
             [self.post(self.secret, "eng-2")], peer=peer, difficulty=DIFFICULTY
         )
@@ -289,7 +292,8 @@ class FederationGateTests(unittest.TestCase):
         self.assertIn("board not served", result["refused"][0]["reason"])
 
     def test_an_explicit_author_list_overrides_the_follow_list(self) -> None:
-        peer = dict(self.peer, accepted_authors=self.stranger)
+        self.store.add_peer(self.peer["address"], accepted_authors=self.stranger)
+        peer = self.store.get_peer(self.peer["address"])
         accepted = self.store.ingest(
             [self.post(self.stranger_secret, "eng-1")], peer=peer, difficulty=DIFFICULTY
         )
@@ -452,3 +456,73 @@ class SyncSummaryTests(unittest.TestCase):
     def _services(self):
         _app, services, _base = build_app(forum_difficulty=DIFFICULTY)
         return services
+
+
+class FederationHardeningTests(unittest.TestCase):
+    """The peer gate: only an added peer, and only what it was added for."""
+
+    def setUp(self) -> None:
+        self.store, self.keys, self.db = make_store(f"harden-{id(object())}")
+        self.address, self.secret = forum_mod.generate_identity()
+        self.store.add_follow(self.address)
+        self.store.add_peer("127.0.0.1:9999")
+        self.peer = self.store.get_peer("127.0.0.1:9999")
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def post(self, body="x"):
+        return forum_mod.build_post(
+            body, self.secret, board="eng-1", difficulty=DIFFICULTY
+        ).as_dict
+
+    def test_a_peer_address_rejects_everything_that_is_not_a_bare_host(self) -> None:
+        for bad in (
+            "http://host",
+            "user@host",
+            "a/b",
+            "host port",
+            "",
+            "a\nb",
+            "https://evil.i2p",
+            "10.0.0.5:8080:9090",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ForumStoreError):
+                self.store.add_peer(bad)
+
+    def test_an_i2p_peer_cannot_carry_a_port(self) -> None:
+        with self.assertRaises(ForumStoreError):
+            self.store.add_peer("gateway.i2p:8080")
+        # The bare .i2p name is still fine.
+        before = len(self.store.peers())
+        self.store.add_peer("gateway.i2p")
+        self.assertEqual(len(self.store.peers()), before + 1)
+        self.assertEqual(self.store.peers()[-1]["address"], "gateway.i2p")
+
+    def test_a_peer_that_was_never_added_cannot_write(self) -> None:
+        # The gate is the peer list: an address that is not a peer records
+        # nothing, whatever it says about itself.
+        stranger = {
+            "address": "10.9.9.9",
+            "boards": "eng-1",
+            "accepted_authors": self.address,
+        }
+        result = self.store.ingest([self.post()], peer=stranger, difficulty=DIFFICULTY)
+        self.assertEqual(result["accepted"], [])
+        self.assertEqual(self.store.count_posts("eng-1"), 0)
+
+    def test_a_post_that_is_already_known_is_not_stored_twice(self) -> None:
+        payload = self.post()
+        self.store.ingest([payload], peer=self.peer, difficulty=DIFFICULTY)
+        again = self.store.ingest([payload], peer=self.peer, difficulty=DIFFICULTY)
+        self.assertEqual(again["accepted"], [])
+        self.assertEqual(again["refused"][0]["reason"], "already known")
+        self.assertEqual(len(self.store.board_posts("eng-1")), 1)
+
+    def test_a_flood_of_posts_is_rate_limited_by_work(self) -> None:
+        # Each post needs its own proof of work, so a flood costs the sender a
+        # real search per post while verification is one hash.
+        payloads = [self.post(f"flood {i}") for i in range(5)]
+        result = self.store.ingest(payloads, peer=self.peer, difficulty=DIFFICULTY)
+        self.assertEqual(len(result["accepted"]), 5)
+        self.assertEqual(self.store.count_posts("eng-1"), 5)

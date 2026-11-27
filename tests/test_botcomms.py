@@ -23,6 +23,7 @@ ROOT = Path(_ROOT_TMP.name)
 def tearDownModule():
     _ROOT_TMP.cleanup()
 
+
 TOKEN = "bot-test-token"
 
 

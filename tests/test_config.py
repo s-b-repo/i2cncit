@@ -21,7 +21,6 @@ def tearDownModule():
     _BASE_TMP.cleanup()
 
 
-
 class Environment(unittest.TestCase):
     def setUp(self) -> None:
         self._saved = dict(os.environ)

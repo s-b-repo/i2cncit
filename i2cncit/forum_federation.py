@@ -70,6 +70,12 @@ def fetch_posts(
 
 
 def _get(peer: dict, i2p_proxy: str, token: str, path: str) -> requests.Response:
+    """Fetch one peer resource, refusing oversized answers.
+
+    The body is streamed and read in chunks up to a hard cap, and the read is
+    abandoned as soon as the cap is exceeded. Without the stream a peer that
+    claims a huge body decides how much memory and bandwidth this node spends.
+    """
     url = peer_url(peer, path)
     proxies = _proxies(peer, i2p_proxy)
     try:
@@ -78,21 +84,45 @@ def _get(peer: dict, i2p_proxy: str, token: str, path: str) -> requests.Response
             timeout=SYNC_TIMEOUT,
             headers=headers(token),
             proxies=proxies,
-            stream=False,
+            stream=True,
         )
     except requests.RequestException as exc:
         raise FederationError(
             f"could not reach {peer['address']}: {type(exc).__name__}"
         ) from exc
     if response.status_code != 200:
+        response.close()
         raise FederationError(
             f"{peer['address']} answered HTTP {response.status_code} for {path}"
         )
-    if len(response.content) > MAX_PULL_BYTES:
+
+    declared = response.headers.get("Content-Length")
+    if declared and declared.isdigit() and int(declared) > MAX_PULL_BYTES:
+        response.close()
         raise FederationError(
-            f"{peer['address']} returned more than {MAX_PULL_BYTES} bytes"
+            f"{peer['address']} claims {declared} bytes, over the "
+            f"{MAX_PULL_BYTES} limit"
         )
-    return response
+
+    body = bytearray()
+    try:
+        for chunk in response.iter_content(chunk_size=8192):
+            if not chunk:
+                continue
+            body += chunk
+            if len(body) > MAX_PULL_BYTES:
+                response.close()
+                raise FederationError(
+                    f"{peer['address']} returned more than {MAX_PULL_BYTES} bytes"
+                )
+    except requests.RequestException as exc:
+        raise FederationError(f"{peer['address']} failed mid-download") from exc
+    finally:
+        response.close()
+
+    # A normal Response shaped from the bytes already read, so the callers keep
+    # their .json() and .text interface.
+    return _bounded_response(response, bytes(body))
 
 
 def peer_url(peer: dict, path: str) -> str:
@@ -137,6 +167,18 @@ def sync_peer(
         summary["accepted"] += len(result["accepted"])
         summary["refused"] += len(result["refused"])
     return summary
+
+
+def _bounded_response(original: requests.Response, body: bytes) -> requests.Response:
+    """A fresh Response carrying the capped body and the original status."""
+    rebuilt = requests.Response()
+    rebuilt.status_code = original.status_code
+    rebuilt.headers.update(
+        {k: v for k, v in original.headers.items() if k.lower() != "content-length"}
+    )
+    rebuilt.headers["Content-Length"] = str(len(body))
+    rebuilt._content = body
+    return rebuilt
 
 
 __all__ = [

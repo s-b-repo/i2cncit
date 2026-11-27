@@ -128,7 +128,10 @@ class EngagementScope:
         for item in targets_raw:
             if not isinstance(item, str) or not item.strip():
                 return "scope target entries must be non-empty strings"
-            host = item.strip().strip("[]").lower().rstrip(".")
+            # Normalise to a bare host so a roster entry with a port still
+            # matches a scope target written with brackets.
+            host, _port = split_host_port(item.strip().rstrip("/").lower())
+            host = (host or item.strip()).strip("[]").rstrip(".")
             if host:
                 targets.add(host)
 
@@ -228,12 +231,15 @@ class EngagementScope:
 
     def decide(self, host: str) -> ScopeDecision:
         """Is ``host`` (a bare host or ``host:port``) authorised?"""
-        cleaned = host.strip().strip("[]").rstrip("/").lower()
+        cleaned = host.strip().rstrip("/").lower()
         if not cleaned:
             return ScopeDecision(False, "empty target")
+        # Split first, then strip brackets: "[2001:db8::1]:8080" parses as a host
+        # and a port, but stripping the brackets first leaves an unparseable
+        # mess and silently blackholes every IPv6 target that carries a port.
         hostname, _port = split_host_port(cleaned)
         if hostname:
-            cleaned = hostname
+            cleaned = hostname.strip("[]")
 
         if not self.loaded():
             if not self.required:

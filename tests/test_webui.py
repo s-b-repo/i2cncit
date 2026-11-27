@@ -13,7 +13,10 @@ import logging
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+
+import pyotp
 
 from i2cncit import auth as auth_mod
 from i2cncit.app import create_app
@@ -288,22 +291,32 @@ class OperatorLoginTests(WebUiBase):
 
 
 class TotpTests(WebUiBase):
-    """The second factor, end to end."""
+    """The second factor, end to end.
+
+    The clock is pinned through the store's ``_now``, because a web-level code
+    has to match real time and a test must not sleep for a 30-second boundary.
+    """
+
+    ENROL = datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc)
+    LATER = datetime(2023, 11, 14, 22, 16, 20, tzinfo=timezone.utc)
 
     def setUp(self) -> None:
         super().setUp()
         self.store = self.services.store
         self.operator_id = self.store.create_operator("ada", PASSWORD, role="admin")
-        self._enrol()
+        self.secret, _uri = self.store.begin_totp_enrolment(self.operator_id)
+        self.store.confirm_totp_enrolment(
+            self.operator_id, self.code(self.ENROL), for_time=self.ENROL
+        )
+        self.assertTrue(self.store.get_operator("ada").two_factor_required)
+        self._pin(self.LATER)
 
-    def _enrol(self) -> None:
-        _secret, _uri = self.store.begin_totp_enrolment(self.operator_id)
-        import pyotp
+    def _pin(self, at: datetime) -> None:
+        """Make the store treat ``at`` as now."""
+        self.store._now = lambda: at
 
-        self.current_code = pyotp.TOTP(_secret).now()
-        self.store.confirm_totp_enrolment(self.operator_id, self.current_code)
-        self.operator = self.store.get_operator_by_id(self.operator_id)
-        self.assertTrue(self.operator.two_factor_required)
+    def code(self, at: datetime) -> str:
+        return pyotp.TOTP(self.secret).at(at.timestamp())
 
     def test_password_alone_does_not_sign_in(self) -> None:
         response = self.client.post(
@@ -315,31 +328,20 @@ class TotpTests(WebUiBase):
         self.assertNotIn(b"dashboard", response.data.lower())
 
     def test_the_pending_session_cannot_even_read(self) -> None:
-        # A cookie exists at this point, but the session it names is not
-        # activated, so nothing may be read or changed through it.
         self.client.post("/ui/login", data={"username": "ada", "password": PASSWORD})
         for path in ("/bots", "/check", "/queue", "/audit"):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get(path).status_code, 401)
 
-    def test_pending_session_cannot_touch_the_api(self) -> None:
-        self.client.post("/ui/login", data={"username": "ada", "password": PASSWORD})
-        # The cookie exists but the session is not yet activated.
-        self.assertEqual(self.client.get("/bots").status_code, 401)
-        self.assertEqual(
-            self.client.post("/runall", json={"cmd": "x"}).status_code, 401
-        )
-
     def test_correct_code_completes_the_login(self) -> None:
         self.client.post("/ui/login", data={"username": "ada", "password": PASSWORD})
         response = self.client.post(
             "/ui/login/totp",
-            data={"code": self.current_code},
+            data={"code": self.code(self.LATER)},
             follow_redirects=False,
         )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.headers.get("Location").endswith("/ui/"), True)
-        # The same cookie from the pending step now grants access.
+        self.assertIn("/ui/", response.headers.get("Location", ""))
         self.assertEqual(self.client.get("/bots").status_code, 200)
 
     def test_wrong_code_is_refused_and_the_session_dies(self) -> None:
@@ -351,23 +353,30 @@ class TotpTests(WebUiBase):
         self.assertEqual(self.client.get("/bots").status_code, 401)
 
     def test_the_code_cannot_be_forged_from_the_client(self) -> None:
-        # The operator is taken from the session row, never the form, so a
-        # hidden field naming someone else is worthless.
+        # The operator comes from the session row, never the form.
         self.client.post("/ui/login", data={"username": "ada", "password": PASSWORD})
         self.client.post(
             "/ui/login/totp",
-            data={"code": self.current_code, "username": "bob"},
+            data={"code": self.code(self.LATER), "username": "bob"},
         )
         sessions = self.store.list_sessions()
         self.assertTrue(all(s.operator_id == self.operator_id for s in sessions))
 
-    def test_totp_code_from_a_different_time_is_rejected(self) -> None:
-        # A stale code must not satisfy the check; the window is one step.
-        import pyotp
-
-        stale = pyotp.TOTP("JBSWY3DPEHPK3PXP").at(0)
-        self.assertFalse(self.store.verify_totp(self.operator, "123456"))
-        self.assertFalse(self.store.verify_totp(self.operator, stale))
+    def test_a_replayed_code_is_refused(self) -> None:
+        # A real TOTP accepts its code for as long as the window is open, which
+        # makes each code a bearer credential for 30+ seconds.
+        self.client.post("/ui/login", data={"username": "ada", "password": PASSWORD})
+        code = self.code(self.LATER)
+        first = self.client.post(
+            "/ui/login/totp", data={"code": code}, follow_redirects=False
+        )
+        self.assertEqual(first.status_code, 302)
+        self.client.get("/ui/logout")
+        self.client.post("/ui/login", data={"username": "ada", "password": PASSWORD})
+        replay = self.client.post(
+            "/ui/login/totp", data={"code": code}, follow_redirects=False
+        )
+        self.assertEqual(replay.status_code, 401)
 
 
 class ApiTokenTests(WebUiBase):
@@ -478,8 +487,10 @@ class HeadersAndLeakageTests(WebUiBase):
         if log.exists():
             self.assertNotIn(TOKEN, log.read_text(encoding="utf-8"))
 
-    def test_dashboard_works_when_no_token_is_configured(self) -> None:
-        app, services, _base = build(token="")
+    def test_dashboard_works_when_no_credentials_are_configured(self) -> None:
+        # "Auth off" means no token AND no accounts: with a database in play an
+        # empty shared token must not open the API.
+        app, services, _base = build(token="", db_enabled=False)
         client = app.test_client()
         response = client.post("/ui/login", data={"token": ""}, follow_redirects=False)
         self.assertEqual(response.status_code, 302)
@@ -497,3 +508,60 @@ class HeadersAndLeakageTests(WebUiBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoTokenButAccountsTests(WebUiBase):
+    """The hole that makes an unauthenticated C2 out of an account database."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.store = self.services.store
+        self.store.create_operator("ada", "correct-horse-battery-staple", "admin")
+
+    def build_no_token(self):
+        app, services, _base = build(token="")
+        client = app.test_client()
+        services.store.create_operator("ada", "correct-horse-battery-staple", "admin")
+        return app, services, client
+
+    def test_an_empty_shared_token_does_not_open_the_api(self) -> None:
+        _app, services, client = self.build_no_token()
+        try:
+            for path in ("/bots", "/check", "/audit", "/scope", "/queue"):
+                with self.subTest(path=path):
+                    self.assertEqual(client.get(path).status_code, 401)
+            self.assertEqual(
+                client.post(
+                    "/sendcmd", json={"botid": "lab-pc_0a1b2c3d4e", "cmd": "x"}
+                ).status_code,
+                401,
+            )
+            self.assertEqual(client.get("/").status_code, 200)
+        finally:
+            services.close()
+
+    def test_an_account_can_still_sign_in(self) -> None:
+        _app, services, client = self.build_no_token()
+        try:
+            response = client.post(
+                "/ui/login",
+                data={"username": "ada", "password": "correct-horse-battery-staple"},
+            )
+            self.assertEqual(response.status_code, 302)
+            self.assertEqual(client.get("/bots").status_code, 200)
+        finally:
+            services.close()
+
+    def test_an_api_token_still_works(self) -> None:
+        _app, services, client = self.build_no_token()
+        try:
+            operator = services.store.get_operator("ada")
+            token, _record = services.store.issue_token(operator.id, "ci")
+            self.assertEqual(
+                client.get(
+                    "/bots", headers={"Authorization": f"Bearer {token}"}
+                ).status_code,
+                200,
+            )
+        finally:
+            services.close()

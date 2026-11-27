@@ -147,12 +147,24 @@ instance rather than your primary one.
 
 - **Bearer-token replay.** The token travels in every request. With no TLS it
   is visible on the wire; it is compared in constant time.
+- **Second-factor codes are single-use.** Each accepted TOTP code records the
+  counter it was issued for, so a code cannot be replayed inside its own
+  30-second window. Codes are still usable within the one-step skew allowance,
+  because a phone clock can legitimately drift by that much.
 - **Session-cookie theft.** Stealing the dashboard cookie grants the session
   until it expires. It is `HttpOnly` and `SameSite=Strict`, holds a digest
   rather than the token, and expires after an hour idle — but it is still a
   bearer credential, which is why TLS matters.
 - **Plain-HTTP login.** The login form posts the token as a form field. Over
   plain HTTP that is on the wire like anything else.
+- **The findings board trusts only peers you added.** A node serves its boards to
+  any authenticated caller, but only *accepts* posts from addresses in its peer
+  table, and only for the boards and identities listed against that peer. An
+  `.i2p` peer address may not carry a port, because a port would otherwise cause
+  a clearnet dial outside the router proxy.
+- **`/getcmd` is scope-checked per bot.** The broadcast queue is reachable by any
+  polling bot, since it is meant for all of them; a per-bot command for a host
+  outside the engagement is refused with 403 and recorded as a denial.
 - **No per-agent credentials.** Every agent knows the same secret, so a
   compromised agent can impersonate the C2 to other agents, and one leaked
   token yields the whole fleet.

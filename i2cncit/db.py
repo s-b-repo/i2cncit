@@ -59,6 +59,9 @@ CREATE TABLE IF NOT EXISTS operators (
     password_hash  TEXT NOT NULL,
     totp_secret    TEXT,                 -- sealed with the DEK
     totp_confirmed INTEGER NOT NULL DEFAULT 0,
+    -- The last TOTP counter accepted for this operator. Without it a code is
+    -- replayable as often as its 30-second window is open.
+    totp_last_step  INTEGER,
     role           TEXT NOT NULL DEFAULT 'operator',
     disabled       INTEGER NOT NULL DEFAULT 0,
     failed_attempts INTEGER NOT NULL DEFAULT 0,
@@ -144,6 +147,7 @@ class Operator:
     password_hash: str
     totp_secret: str | None
     totp_confirmed: bool
+    totp_last_step: int | None
     role: str
     disabled: bool
     failed_attempts: int
@@ -379,6 +383,7 @@ def row_to_operator(row: sqlite3.Row) -> Operator:
         password_hash=row["password_hash"],
         totp_secret=row["totp_secret"],
         totp_confirmed=bool(row["totp_confirmed"]),
+        totp_last_step=row["totp_last_step"],
         role=row["role"],
         disabled=bool(row["disabled"]),
         failed_attempts=row["failed_attempts"],

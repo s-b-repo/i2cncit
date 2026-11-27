@@ -12,6 +12,7 @@ import os
 import re
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from i2cncit.crypto import (
@@ -178,9 +179,7 @@ class KeyManagerTests(Environment):
             return reencrypt
 
         manager.begin_dek_rotation()
-        migrated = reencrypt_all(
-            manager, ((row, make_reencrypt(row)) for row in rows)
-        )
+        migrated = reencrypt_all(manager, ((row, make_reencrypt(row)) for row in rows))
         self.assertEqual(migrated, 3)
         for i, row in enumerate(rows):
             self.assertEqual(manager.unseal(row["totp_secret"]), f"secret-{i}")
@@ -290,85 +289,99 @@ class OperatorStoreTests(Environment):
 
 
 class TwoFactorTests(OperatorStoreTests):
+    """The second factor, end to end.
+
+    Codes are generated for explicit instants rather than "now", so the tests
+    neither sleep nor accidentally reuse the code that enrolment consumed. The
+    operator's name is distinct from the inherited cases so both can share one
+    database.
+    """
+
+    USER = "totp-user"
+    ENROL = datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc)
+    LATER = datetime(2023, 11, 14, 22, 16, 20, tzinfo=timezone.utc)
+
+    def setUp(self) -> None:
+        super().setUp()
+        import pyotp
+
+        self.pyotp = pyotp
+        self.operator_id = self.create(
+            self.USER, "correct-horse-battery-staple", "admin"
+        )
+        self.secret, _uri = self.store.begin_totp_enrolment(self.operator_id)
+        self.store.confirm_totp_enrolment(
+            self.operator_id, self.code(self.ENROL), for_time=self.ENROL
+        )
+        self.assertTrue(self.store.get_operator(self.USER).two_factor_required)
+
+    def code(self, at: datetime) -> str:
+        return self.pyotp.TOTP(self.secret).at(at.timestamp())
+
+    def authenticate(self, code="", at=None):
+        return self.store.authenticate(
+            self.USER, "correct-horse-battery-staple", code, for_time=at
+        )
+
     def test_enrolment_returns_a_secret_and_a_uri(self) -> None:
-        operator_id = self.create()
-        secret, uri = self.store.begin_totp_enrolment(operator_id)
-        self.assertTrue(secret)
+        _secret, uri = self.store.begin_totp_enrolment(self.operator_id)
         self.assertTrue(uri.startswith("otpauth://totp/"))
 
     def test_the_secret_is_encrypted_at_rest(self) -> None:
-        operator_id = self.create()
-        secret, _uri = self.store.begin_totp_enrolment(operator_id)
         row = self.db.query_one(
-            "SELECT totp_secret FROM operators WHERE id = ?", (operator_id,)
+            "SELECT totp_secret FROM operators WHERE id = ?", (self.operator_id,)
         )
-        self.assertNotIn(secret, row["totp_secret"])
+        self.assertNotIn(self.secret, row["totp_secret"])
 
-    def test_a_current_code_completes_enrolment(self) -> None:
-        import pyotp
-
-        operator_id = self.create()
-        secret, _uri = self.store.begin_totp_enrolment(operator_id)
-        self.assertTrue(
-            self.store.confirm_totp_enrolment(operator_id, pyotp.TOTP(secret).now())
-        )
-        operator = self.store.get_operator_by_id(operator_id)
-        self.assertTrue(operator.two_factor_required)
-
-    def test_a_wrong_code_does_not_activate(self) -> None:
-        operator_id = self.create()
-        secret, _uri = self.store.begin_totp_enrolment(operator_id)
-        with self.assertRaises(OperatorError):
-            self.store.confirm_totp_enrolment(operator_id, "000000")
-        self.assertFalse(self.store.get_operator_by_id(operator_id).totp_confirmed)
-        self.assertTrue(secret)
-
-    def test_password_alone_is_refused_once_enrolled(self) -> None:
-        import pyotp
-
-        operator_id = self.create()
-        secret, _uri = self.store.begin_totp_enrolment(operator_id)
-        self.store.confirm_totp_enrolment(operator_id, pyotp.TOTP(secret).now())
-        ok, reason, _operator = self.store.authenticate(
-            "ada", "correct-horse-battery-staple"
-        )
+    def test_password_alone_does_not_sign_in(self) -> None:
+        ok, reason, _operator = self.authenticate()
         self.assertTrue(ok)
         self.assertEqual(reason, "need_totp")
 
-    def test_password_plus_code_authenticates(self) -> None:
-        import pyotp
-
-        operator_id = self.create()
-        secret, _uri = self.store.begin_totp_enrolment(operator_id)
-        self.store.confirm_totp_enrolment(operator_id, pyotp.TOTP(secret).now())
-        ok, reason, _operator = self.store.authenticate(
-            "ada", "correct-horse-battery-staple", pyotp.TOTP(secret).now()
-        )
-        self.assertTrue(ok)
+    def test_password_plus_a_fresh_code_authenticates(self) -> None:
+        ok, reason, _operator = self.authenticate(self.code(self.LATER), self.LATER)
+        self.assertTrue(ok, reason)
         self.assertEqual(reason, "ok")
 
-    def test_the_secret_survives_a_restart(self) -> None:
-        import pyotp
+    def test_a_wrong_code_is_refused(self) -> None:
+        ok, reason, _operator = self.authenticate("000000", self.LATER)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "bad_totp")
 
-        operator_id = self.create()
-        secret, _uri = self.store.begin_totp_enrolment(operator_id)
-        self.store.confirm_totp_enrolment(operator_id, pyotp.TOTP(secret).now())
+    def test_a_code_is_accepted_exactly_once(self) -> None:
+        # A real TOTP verifier accepts a code for as long as its window is
+        # open, which makes each code a bearer credential for 30+ seconds.
+        code = self.code(self.LATER)
+        operator = self.store.get_operator(self.USER)
+        self.assertTrue(self.store.verify_totp(operator, code, self.LATER))
+        for _ in range(2):
+            self.assertFalse(
+                self.store.verify_totp(
+                    self.store.get_operator(self.USER), code, self.LATER
+                )
+            )
+
+    def test_the_secret_survives_a_restart(self) -> None:
+        from i2cncit.crypto import KeyManager
+
         reopened = OperatorStore(self.db, KeyManager(self.db.keyring()))
         ok, reason, _ = reopened.authenticate(
-            "ada", "correct-horse-battery-staple", pyotp.TOTP(secret).now()
+            self.USER, "correct-horse-battery-staple", self.code(self.LATER), self.LATER
         )
         self.assertTrue(ok, reason)
 
     def test_disabling_two_factor_removes_it(self) -> None:
-        import pyotp
-
-        operator_id = self.create()
-        secret, _uri = self.store.begin_totp_enrolment(operator_id)
-        self.store.confirm_totp_enrolment(operator_id, pyotp.TOTP(secret).now())
-        self.store.disable_totp(operator_id)
-        ok, reason, _ = self.store.authenticate("ada", "correct-horse-battery-staple")
+        self.store.disable_totp(self.operator_id)
+        ok, reason, _operator = self.authenticate()
         self.assertTrue(ok)
         self.assertEqual(reason, "ok")
+
+    def test_a_wrong_code_during_enrolment_does_not_activate(self) -> None:
+        fresh = self.create("enrol-bob", "correct-horse-battery-staple")
+        self.store.begin_totp_enrolment(fresh)
+        with self.assertRaises(OperatorError):
+            self.store.confirm_totp_enrolment(fresh, "000000", self.LATER)
+        self.assertFalse(self.store.get_operator_by_id(fresh).totp_confirmed)
 
 
 class ApiTokenTests(OperatorStoreTests):

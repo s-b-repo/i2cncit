@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pyotp
 from argon2 import PasswordHasher
@@ -41,6 +41,8 @@ MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_MINUTES = 5
 TOKEN_BYTES = 32
 TOTP_STEP_SECONDS = 30
+# One step either side of now: phone clocks drift, and 30s windows are tight.
+TOTP_VALID_WINDOW = 1
 TOTP_DIGITS = 6
 ISSUER = "i2cncit"
 
@@ -99,6 +101,8 @@ class OperatorStore:
     def __init__(self, database: dbmod.Database, keys: KeyManager | None):
         self.db = database
         self.keys = keys
+        # Overridden by tests so a whole login can be pinned to an instant.
+        self._now = dbmod.utcnow
 
     # -- operators -------------------------------------------------------
 
@@ -244,12 +248,14 @@ class OperatorStore:
         )
         return secret, uri
 
-    def confirm_totp_enrolment(self, operator_id: int, code: str) -> bool:
+    def confirm_totp_enrolment(
+        self, operator_id: int, code: str, for_time: datetime | None = None
+    ) -> bool:
         """Verify the first code, which turns 2FA on for this operator."""
         operator = self.get_operator_by_id(operator_id)
         if operator is None or not operator.totp_secret:
             raise OperatorError("no enrolment in progress")
-        if not self.verify_totp(operator, code):
+        if not self.verify_totp(operator, code, for_time=for_time):
             raise OperatorError("that code did not match; enrolment not activated")
         self.db.execute(
             "UPDATE operators SET totp_confirmed = 1, updated_at = ? WHERE id = ?",
@@ -264,26 +270,68 @@ class OperatorStore:
             (dbmod.iso(dbmod.utcnow()), operator_id),
         )
 
-    def verify_totp(self, operator: dbmod.Operator, code: str) -> bool:
-        """Check a current TOTP code, allowing a small clock-skew window."""
+    def verify_totp(
+        self,
+        operator: dbmod.Operator,
+        code: str,
+        for_time: datetime | None = None,
+    ) -> bool:
+        # ``for_time`` defaults to real now; tests pass an explicit instant to
+        # avoid sleeping for a 30-second boundary.
+        """Check a current TOTP code, once.
+
+        Two things a verifier must do that a bare ``TOTP.verify`` does not:
+
+        * allow a small clock-skew window, because phone clocks drift and 30
+          second windows are tight;
+        * refuse a code that has already been accepted, because a code that
+          verifies is a bearer credential for as long as its window is open.
+
+        Both are here, so the counter is recorded in the same statement that
+        accepts the code. The transaction means two concurrent submissions of
+        the same code cannot both succeed.
+        """
         if not operator.totp_secret:
             raise OperatorError("this operator has no second factor enrolled")
         secret = self._open_secret(operator.totp_secret)
         cleaned = "".join(ch for ch in str(code) if ch.isdigit())
         if len(cleaned) != TOTP_DIGITS:
             return False
+
+        now = for_time or self._now()
         totp = pyotp.TOTP(secret)
-        return totp.verify(
+        if not totp.verify(
             cleaned,
-            # One step either side: phone clocks drift and 30s windows are tight.
-            valid_window=1,
-            for_time=dbmod.utcnow(),
-        )
+            valid_window=TOTP_VALID_WINDOW,
+            for_time=now,
+        ):
+            return False
+
+        # The counter this code corresponds to. Codes within the skew window
+        # map to the step whose value was presented, so a replayed code has the
+        # same counter and is refused by the update below.
+        step = totp.timecode(now)
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT totp_last_step FROM operators WHERE id = ?", (operator.id,)
+            ).fetchone()
+            last = row["totp_last_step"] if row else None
+            if last is not None and step <= last:
+                return False
+            conn.execute(
+                "UPDATE operators SET totp_last_step = ?, updated_at = ? WHERE id = ?",
+                (step, dbmod.iso(dbmod.utcnow()), operator.id),
+            )
+        return True
 
     # -- login -----------------------------------------------------------
 
     def authenticate(
-        self, username: str, password: str, totp_code: str = ""
+        self,
+        username: str,
+        password: str,
+        totp_code: str = "",
+        for_time: datetime | None = None,
     ) -> tuple[bool, str, dbmod.Operator | None]:
         """Verify a login. ``(ok, reason, operator)``.
 
@@ -308,7 +356,7 @@ class OperatorStore:
         if operator.two_factor_required:
             if not totp_code:
                 return True, "need_totp", operator
-            if not self.verify_totp(operator, totp_code):
+            if not self.verify_totp(operator, totp_code, for_time=for_time):
                 self._register_failure(operator)
                 return False, "bad_totp", None
         return True, "ok", operator
@@ -518,6 +566,7 @@ __all__ = [
     "OperatorStore",
     "ISSUER",
     "TOTP_DIGITS",
+    "TOTP_VALID_WINDOW",
     "TOTP_STEP_SECONDS",
     "generate_api_token",
     "hash_password",

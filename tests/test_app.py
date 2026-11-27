@@ -32,6 +32,7 @@ ROOT = Path(_ROOT_TMP.name)
 def tearDownModule():
     _ROOT_TMP.cleanup()
 
+
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 SCOPE = {

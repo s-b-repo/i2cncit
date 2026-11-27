@@ -19,6 +19,7 @@ cannot set a header.
 from __future__ import annotations
 
 import logging
+import secrets
 
 from flask import (
     Blueprint,
@@ -618,11 +619,20 @@ def _set_session_cookie(response: Response, db_session) -> None:
     )
 
 
-def _signed_in(db_session) -> Response:
-    """Sign in: set the session cookie and the CSRF header for the first call."""
+def _signed_in(db_session=None) -> Response:
+    """Sign in: set the session cookie and the CSRF header for the first call.
+
+    With no operator store there is no database to hold a session, so the page
+    gets a per-render CSRF token instead. Every request is already allowed
+    through in that mode, so there is nothing for a CSRF token to protect and
+    nothing to revoke.
+    """
     response = redirect(url_for("webui.dashboard"))
-    _set_session_cookie(response, db_session)
-    response.headers["X-CSRF-Token"] = db_session.csrf_token
+    if db_session is not None:
+        _set_session_cookie(response, db_session)
+        response.headers["X-CSRF-Token"] = db_session.csrf_token
+    else:
+        response.headers["X-CSRF-Token"] = secrets.token_urlsafe(24)
     return response
 
 
@@ -687,7 +697,11 @@ def login():
             LOG.warning("Failed dashboard login from %s", request.remote_addr)
             return _login_page(None, "That token was not accepted.", status=401)
         LOG.info("Dashboard sign-in (shared token) from %s", request.remote_addr)
-        return _signed_in(_operator_store().create_session(None, kind="web"))
+        store = _store()
+        # With no database there is no session row to create, so the page gets
+        # an ephemeral CSRF token instead; every request is already permitted.
+        session = store.create_session(None, kind="web") if store is not None else None
+        return _signed_in(session)
 
     # Operator mode: password first.
     username = request.form.get("username", "")
@@ -798,6 +812,7 @@ def dashboard():
         return redirect(url_for("webui.login"))
     # The page embeds this session's CSRF token, which the JS sends back on
     # every state-changing call. The access token itself is never rendered.
-    page = _page(DASHBOARD_HTML, csrf=auth_mod.csrf_token())
-    page.headers["X-CSRF-Token"] = auth_mod.csrf_token()
+    csrf = auth_mod.csrf_token() or secrets.token_urlsafe(24)
+    page = _page(DASHBOARD_HTML, csrf=csrf)
+    page.headers["X-CSRF-Token"] = csrf
     return page
