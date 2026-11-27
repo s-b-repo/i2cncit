@@ -101,6 +101,53 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_tokens_hash ON api_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_tokens_operator ON api_tokens(operator_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_operator ON sessions(operator_id);
+
+-- The federated findings board shares this file: posts are immutable and
+-- signed, identities are sealed with the data key, and peers are the only
+-- addresses this node will ever pull from.
+CREATE TABLE IF NOT EXISTS forum_posts (
+    hash        TEXT PRIMARY KEY,
+    author      TEXT NOT NULL,
+    board       TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    parent      TEXT NOT NULL DEFAULT '',
+    body        TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    pow_nonce   TEXT NOT NULL,
+    signature   TEXT NOT NULL,
+    origin      TEXT NOT NULL DEFAULT 'local',
+    seen_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS forum_identities (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    address     TEXT NOT NULL UNIQUE,
+    label       TEXT NOT NULL DEFAULT '',
+    secret      TEXT,                       -- sealed with the DEK
+    imported_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS forum_peers (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    address     TEXT NOT NULL UNIQUE,      -- .i2p destination or host:port
+    label       TEXT NOT NULL DEFAULT '',
+    boards      TEXT NOT NULL DEFAULT '',  -- comma-separated; empty = all
+    accepted_authors TEXT NOT NULL DEFAULT '',  -- comma-separated; empty = follow list
+    auto_sync   INTEGER NOT NULL DEFAULT 0,
+    last_sync_at TEXT,
+    last_error  TEXT,
+    added_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS forum_follows (
+    address     TEXT PRIMARY KEY,
+    label       TEXT NOT NULL DEFAULT '',
+    added_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_posts_board ON forum_posts(board, created_at);
+CREATE INDEX IF NOT EXISTS idx_posts_author ON forum_posts(author);
+CREATE INDEX IF NOT EXISTS idx_posts_seen ON forum_posts(seen_at);
 """
 
 

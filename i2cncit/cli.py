@@ -32,6 +32,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import admin
+from .admin import AdminError
 from .api import (
     DEFAULT_CONFIG,
     DEFAULT_PORT,
@@ -43,6 +45,10 @@ from .api import (
     save_targets,
     valid_target,
 )
+from .config import BASE_DIR, ConfigError, Settings
+from .crypto import CryptoError
+from .db import DatabaseError
+from .operators import OperatorError
 
 TIMEOUT = 30
 
@@ -211,7 +217,77 @@ def build_parser() -> argparse.ArgumentParser:
     t_rm = tsub.add_parser("remove")
     t_rm.add_argument("host")
 
+    add_admin_subcommands(sub, parser)
     return parser
+
+
+def add_admin_subcommands(sub, parser) -> None:
+    """Operator, token and key maintenance, against the database directly.
+
+    These are local, not HTTP: key rotation has to work with the server
+    stopped, and creating an operator must not need a running one.
+    """
+    operator = sub.add_parser(
+        "operator", help="manage operator accounts (local database)"
+    )
+    o = operator.add_subparsers(dest="operator_command", metavar="command")
+
+    o_add = o.add_parser("add", help="create an operator account")
+    o_add.add_argument("username")
+    o_add.add_argument("--role", choices=("operator", "admin"), default="operator")
+    o_add.add_argument(
+        "--password",
+        help="password (default: prompt twice; never on the command line)",
+    )
+
+    o.add_parser("list", help="list operators")
+
+    for name, helptext in (
+        ("disable", "disable an account"),
+        ("enable", "re-enable a disabled account"),
+        ("delete", "delete an account and its tokens and sessions"),
+    ):
+        entry = o.add_parser(name, help=helptext)
+        entry.add_argument("username")
+
+    o_passwd = o.add_parser("passwd", help="change a password and end sessions")
+    o_passwd.add_argument("username")
+    o_passwd.add_argument("--password", help="password (default: prompt twice)")
+
+    o_totp = o.add_parser("totp", help="begin 2FA enrolment")
+    o_totp.add_argument("username")
+    o_verify = o.add_parser("totp-verify", help="confirm a 2FA enrolment code")
+    o_verify.add_argument("username")
+    o_verify.add_argument("code")
+    o_remove = o.add_parser("totp-disable", help="remove 2FA from an account")
+    o_remove.add_argument("username")
+
+    token = sub.add_parser("token", help="manage API tokens (local database)")
+    tk = token.add_subparsers(dest="token_command", metavar="command")
+
+    tk_issue = tk.add_parser("issue", help="issue a token; printed once")
+    tk_issue.add_argument("username")
+    tk_issue.add_argument("name")
+    tk_issue.add_argument("--days", type=int, default=0, help="expiry in days")
+    tk_issue.add_argument("--role", choices=("operator", "admin"), default="operator")
+
+    tk_list = tk.add_parser("list", help="list tokens")
+    tk_list.add_argument("--user", default="")
+
+    tk_revoke = tk.add_parser("revoke", help="revoke a token by id")
+    tk_revoke.add_argument("id", type=int)
+
+    database = sub.add_parser("db", help="database and key maintenance (local)")
+    d = database.add_subparsers(dest="db_command", metavar="command")
+
+    d.add_parser("status", help="show the database and key state")
+    d.add_parser("init", help="create a database and mint a master key")
+    d_init = d.add_parser("rotate-master", help="re-wrap the data key")
+    d_init.add_argument("--key", default="", help="new master key (default: generate)")
+    d.add_parser("rotate-dek", help="rotate the data key and re-encrypt")
+    d.add_parser("finish-rotation", help="drop the previous data key")
+    d.add_parser("rollback-rotation", help="abandon a rotation in progress")
+    d.add_parser("purge", help="delete expired sessions and tokens")
 
 
 def run_cli(argv: list[str] | None = None) -> int:
@@ -223,6 +299,10 @@ def run_cli(argv: list[str] | None = None) -> int:
         return 0
 
     token = args.token or load_token()
+    if args.command in LOCAL_COMMANDS:
+        # These work against the database, so a server token is irrelevant and
+        # a warning about it is just noise.
+        return run_local(args)
     if not token:
         print(
             "warning: no C2_TOKEN set; the server will reject these calls.",
@@ -276,6 +356,121 @@ def run_cli(argv: list[str] | None = None) -> int:
     except ApiError as exc:
         fail(str(exc))
     return 0
+
+
+LOCAL_COMMANDS = ("operator", "token", "db")
+
+
+def run_local(args) -> int:
+    """Dispatch a local admin command against the database file."""
+
+    try:
+        # The database path comes from C2_DB / the default, exactly as it does
+        # for the server, so `docker exec` and the container share one file.
+        settings = Settings.from_env(base_dir=BASE_DIR)
+    except ConfigError as exc:
+        return fail(str(exc))
+    stores = None
+    try:
+        # `db init` must see a database that does not exist yet, so it runs
+        # before anything opens one.
+        if args.command == "db" and args.db_command == "init":
+            return admin.cmd_db_init(settings)
+        stores = admin.open_stores(settings)
+        return dispatch_local(args, stores, settings)
+    except (AdminError, OperatorError, CryptoError, DatabaseError) as exc:
+        return fail(str(exc))
+    finally:
+        if stores is not None:
+            stores.close()
+
+
+def dispatch_local(args, stores, settings) -> int:
+    command = args.command
+    if command == "operator":
+        return dispatch_operator(args, stores)
+    if command == "token":
+        return dispatch_token(args, stores)
+    return dispatch_db(args, stores, settings)
+
+
+def dispatch_operator(args, stores) -> int:
+    sub = args.operator_command
+    if sub == "add":
+        return admin.cmd_operator_add(
+            stores,
+            args.username,
+            password=args.password or "",
+            role=args.role,
+        )
+    if sub == "list":
+        return admin.cmd_operator_list(stores)
+    if sub == "disable":
+        return admin.cmd_operator_disable(stores, args.username, enable=False)
+    if sub == "enable":
+        return admin.cmd_operator_disable(stores, args.username, enable=True)
+    if sub == "delete":
+        return admin.cmd_operator_delete(stores, args.username)
+    if sub == "passwd":
+        return admin.cmd_operator_passwd(
+            stores, args.username, password=args.password or ""
+        )
+    if sub == "totp":
+        return admin.cmd_operator_totp(stores, args.username)
+    if sub == "totp-verify":
+        return admin.cmd_operator_totp_verify(stores, args.username, args.code)
+    if sub == "totp-disable":
+        return admin.cmd_operator_totp_disable(stores, args.username)
+    if sub is None:
+        print(
+            "operator: add, list, disable, enable, delete, passwd, "
+            "totp, totp-verify, totp-disable",
+            file=sys.stderr,
+        )
+        return 2
+    raise AdminError(f"unknown operator command {sub!r}")
+
+
+def dispatch_token(args, stores) -> int:
+    sub = args.token_command
+    if sub == "issue":
+        return admin.cmd_token_issue(
+            stores, args.username, args.name, days=args.days, role=args.role
+        )
+    if sub == "list":
+        return admin.cmd_token_list(stores, args.user)
+    if sub == "revoke":
+        return admin.cmd_token_revoke(stores, args.id)
+    if sub is None:
+        print("token: issue, list, revoke", file=sys.stderr)
+        return 2
+    raise AdminError(f"unknown token command {sub!r}")
+
+
+def dispatch_db(args, stores, settings) -> int:
+    sub = args.db_command
+    if sub == "status":
+        return admin.cmd_db_status(stores)
+    if sub == "init":
+        return admin.cmd_db_init(stores, settings)
+    if sub == "rotate-master":
+        return admin.cmd_db_rotate_master(stores, args.key)
+    if sub == "rotate-dek":
+        return admin.cmd_db_rotate_dek(stores)
+    if sub == "finish-rotation":
+        return admin.cmd_db_finish_rotation(stores)
+    if sub == "rollback-rotation":
+        return admin.cmd_db_rollback_rotation(stores)
+    if sub == "purge":
+        return admin.cmd_db_purge(stores)
+    if sub is None:
+        print(
+            "db: status, init, rotate-master, rotate-dek, finish-rotation, "
+            "rollback-rotation, purge",
+            file=sys.stderr,
+        )
+        return 2
+    raise AdminError(f"unknown db command {sub!r}")
 
 
 def handle_targets(args, config: Path) -> int:

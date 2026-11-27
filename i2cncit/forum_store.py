@@ -102,9 +102,8 @@ class ForumStore:
     def __init__(self, database, keys):
         self.db = database
         self.keys = keys
-        # executescript() commits any transaction it is given, so it must run
-        # outside an explicit BEGIN or the following COMMIT fails.
-        self.db.conn.executescript(FORUM_SCHEMA)
+        # The tables are created by Database.migrate(), so opening a store on an
+        # existing file is a no-op and the admin CLI sees the same schema.
 
     # -- identities ------------------------------------------------------
 

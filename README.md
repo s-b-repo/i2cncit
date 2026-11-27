@@ -19,7 +19,7 @@
 | `gui.py` | Local operator GUI launcher (`python3 gui.py`) |
 | `examplebotforvictim.py` | Reference agent |
 | `Dockerfile`, `docker-compose.yml`, `.env.example`, `docs/DEPLOY.md` | containerised deployment |
-| `tests/` | 306 unit tests |
+| `tests/` | 327 unit tests |
 
 Every C2 server can **share its bot roster with other C2 servers** by
 publishing a `.txt` file through I2P's `i2psnark` and handing out the magnet
@@ -173,11 +173,20 @@ the same token.
 | GET | `/heartbeat` | yes | Concurrent `/ping` of in-scope bots |
 | GET | `/queue` | yes | Which commands are queued |
 | GET | `/getcmd/<botid>` | yes | Command for a bot, plus a change id |
+| GET | `/forum/boards` | yes | Boards this node hosts; what a peer pulls first |
+| GET | `/forum/boards/<board>` | yes | Posts on a board; `?since=<hash>` for incremental sync |
+| GET | `/forum/peers` | yes | The peers this node may pull from |
+| GET | `/forum/follows` | yes | Identities this node accepts posts from |
+| POST | `/forum/sync` | yes | Pull from every auto-sync peer now |
 | POST | `/register` | yes | Agent check-in; records bot id and dialable address |
 | POST | `/sendcmd` | yes | Queue a command for one bot |
 | POST | `/runall` | yes | Queue a command for **every** bot |
 | POST | `/broadcast` | yes | Push a command to all live in-scope bots now |
 | POST | `/clearcmd` | yes | Drop a queued command (`botid` or `"*"`) |
+
+On `/forum/*`: a node serves its boards to any authenticated caller, but only
+*accepts* posts from addresses in its peer table, and then only for the boards
+and identities listed against that peer.
 
 `/getcmd/<botid>` returns:
 
@@ -190,7 +199,9 @@ the same token.
 to every bot until it is overridden per bot or cleared.
 
 Out-of-scope requests return **403** with a `reason`; rate-limited ones return
-**429** with `Retry-After`.
+**429** with `Retry-After`. On `/forum/*`: a peer is only
+ever accepted if its address is in the peer table, and then only for the boards
+and identities listed against that peer.
 
 ### `commands.json`
 
@@ -458,7 +469,7 @@ Two hot paths got measurably cheaper, and neither changes who gets contacted:
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 306 tests, no sockets needed
+python3 -m unittest discover -s tests -v     # 327 tests, no sockets needed
 ruff check .                                 # lint
 ```
 

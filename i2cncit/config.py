@@ -15,6 +15,9 @@ from typing import Any
 
 from .errors import ConfigError
 
+# The project directory: everything default path resolves against this.
+BASE_DIR = Path(__file__).resolve().parent.parent
+
 
 def _env(name: str, default: str) -> str:
     value = os.environ.get(name)

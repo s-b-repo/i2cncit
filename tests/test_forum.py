@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,11 @@ os.environ["C2_MASTER_KEY"] = generate_master_key()
 
 def tearDownModule() -> None:
     _TMP.cleanup()
+
+
+def _case_id(case: unittest.TestCase) -> str:
+    """A filesystem-safe test id: ``id(object())`` is reused by CPython."""
+    return re.sub(r"[^A-Za-z0-9]+", "-", case.id())
 
 
 def make_store(name: str, difficulty: int = 8):
@@ -462,7 +468,7 @@ class FederationHardeningTests(unittest.TestCase):
     """The peer gate: only an added peer, and only what it was added for."""
 
     def setUp(self) -> None:
-        self.store, self.keys, self.db = make_store(f"harden-{id(object())}")
+        self.store, self.keys, self.db = make_store(f"harden-{_case_id(self)}")
         self.address, self.secret = forum_mod.generate_identity()
         self.store.add_follow(self.address)
         self.store.add_peer("127.0.0.1:9999")
