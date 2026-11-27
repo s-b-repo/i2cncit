@@ -393,3 +393,128 @@ class ParserTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SecretInputTests(unittest.TestCase):
+    """A secret must never reach argv, and the ways in must be unambiguous."""
+
+    def build(self, name):
+        return Settings(
+            base_dir=BASE,
+            shared_dir=BASE / "s",
+            bot_file=BASE / "b",
+            command_file=BASE / "c",
+            magnet_file=BASE / "m",
+            audit_file=None,
+            scope_file=None,
+            db_file=BASE / f"{name}.db",
+            token="",
+            operator="t",
+        )
+
+    def _args(self, **kw):
+        import argparse
+
+        defaults = {
+            "password_stdin": False,
+            "password_file": "",
+            "key_stdin": False,
+            "key_file": "",
+        }
+        defaults.update(kw)
+        return argparse.Namespace(**defaults)
+
+    def test_password_from_a_file(self) -> None:
+        path = BASE / "pw-input.txt"
+        path.write_text("correct-horse-battery-staple\n", encoding="utf-8")
+        self.assertEqual(
+            admin.resolve_password(self._args(password_file=str(path))),
+            "correct-horse-battery-staple",
+        )
+
+    def test_password_from_stdin(self) -> None:
+        import io
+
+        buffer, saved = io.StringIO("another-good-password\n"), sys.stdin
+        sys.stdin = buffer
+        try:
+            self.assertEqual(
+                admin.resolve_password(self._args(password_stdin=True)),
+                "another-good-password",
+            )
+        finally:
+            sys.stdin = saved
+
+    def test_both_password_sources_are_refused(self) -> None:
+        path = BASE / "pw-input.txt"
+        path.write_text("whatever\n", encoding="utf-8")
+        with self.assertRaises(admin.AdminError):
+            admin.resolve_password(
+                self._args(password_stdin=True, password_file=str(path))
+            )
+
+    def test_password_stdin_on_a_terminal_is_refused_not_blocked(self) -> None:
+        # Without this, `--password-stdin` in a terminal waits forever with no
+        # indication that nothing will arrive.
+        buffer, saved = io.StringIO(), sys.stdin
+        sys.stdin = buffer
+        buffer.isatty = lambda: True  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(admin.AdminError):
+                admin.resolve_password(self._args(password_stdin=True))
+        finally:
+            sys.stdin = saved
+
+    def test_both_key_sources_are_refused(self) -> None:
+        path = BASE / "key-input.txt"
+        path.write_text("k\n", encoding="utf-8")
+        with self.assertRaises(admin.AdminError):
+            admin.resolve_key(self._args(key_stdin=True, key_file=str(path)))
+
+    def test_key_from_a_file(self) -> None:
+        path = BASE / "key-input.txt"
+        path.write_text(generate_master_key() + "\n", encoding="utf-8")
+        self.assertEqual(
+            admin.resolve_key(self._args(key_file=str(path))), path.read_text().strip()
+        )
+
+    def test_no_source_generates(self) -> None:
+        self.assertEqual(admin.resolve_key(self._args()), "")
+
+    def test_an_empty_file_is_refused(self) -> None:
+        path = BASE / "empty-input.txt"
+        path.write_text("\n", encoding="utf-8")
+        with self.assertRaises(admin.AdminError):
+            admin.read_secret_file(str(path), "password")
+
+    def test_a_missing_file_is_refused(self) -> None:
+        with self.assertRaises(admin.AdminError):
+            admin.read_secret_file(str(BASE / "absent.txt"), "password")
+
+    def test_trailing_newlines_are_stripped(self) -> None:
+        path = BASE / "pw-crlf.txt"
+        path.write_text("correct-horse-battery-staple\r\n", encoding="utf-8")
+        self.assertEqual(
+            admin.read_secret_file(str(path), "password"),
+            "correct-horse-battery-staple",
+        )
+
+    def test_no_command_line_option_carries_a_secret(self) -> None:
+        # The defect this class guards against: a password or a master key on
+        # argv is readable from /proc/<pid>/cmdline and from shell history, so
+        # no option may accept the secret itself.
+        from i2cncit.cli import build_parser
+
+        forbidden = {"password", "key", "secret"}
+        parser = build_parser()
+        for argv in (
+            ["operator", "add", "you"],
+            ["operator", "passwd", "you"],
+            ["db", "rotate-master"],
+        ):
+            for option in parser.parse_args(argv).__dict__:
+                self.assertNotIn(
+                    option,
+                    forbidden,
+                    f"{argv[0]} {argv[1]}: --{option} takes a secret on argv",
+                )

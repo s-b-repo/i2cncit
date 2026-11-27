@@ -82,6 +82,34 @@ class Controller:
     def audit(self, limit: int = 50) -> list[dict[str, Any]]:
         return self.client.get(f"/audit?limit={limit}").get("records", [])
 
+    # -- federated findings board ----------------------------------------
+
+    def forum_boards(self) -> list[str]:
+        return self.client.get("/forum/boards").get("boards", [])
+
+    def forum_posts(self, board: str) -> list[dict[str, Any]]:
+        return self.client.get(f"/forum/boards/{board}").get("posts", [])
+
+    def forum_peers(self) -> list[dict[str, Any]]:
+        return self.client.get("/forum/peers").get("peers", [])
+
+    def forum_follows(self) -> list[str]:
+        return self.client.get("/forum/follows").get("follows", [])
+
+    def forum_sync(self) -> dict[str, Any]:
+        return self.client.post("/forum/sync", {})
+
+    def forum_post(self, board: str, body: str) -> Any:
+        return self.client.post("/forum/posts", {"board": board, "body": body})
+
+    # -- operators ------------------------------------------------------
+
+    def operators(self) -> list[dict[str, Any]]:
+        return self.client.get("/operators").get("operators", [])
+
+    def tokens(self) -> list[dict[str, Any]]:
+        return self.client.get("/tokens").get("tokens", [])
+
     # -- writes (server-side scope and audit still apply) ----------------
 
     def send(self, botid: str, cmd: str) -> Any:
@@ -278,12 +306,14 @@ class Gui:
             "commands": ("Commands", self._fill_commands_tab),
             "queue": ("Queue", self._fill_queue_tab),
             "scope": ("Scope", self._fill_scope_tab),
+            "forum": ("Board", self._fill_forum_tab),
             "audit": ("Audit", self._fill_audit_tab),
         }
         self.bots_tab = ttk.Frame(notebook, padding=8)
         self.commands_tab = ttk.Frame(notebook, padding=8)
         self.queue_tab = ttk.Frame(notebook, padding=8)
         self.scope_tab = ttk.Frame(notebook, padding=8)
+        self.forum_tab = ttk.Frame(notebook, padding=8)
         self.audit_tab = ttk.Frame(notebook, padding=8)
 
         for key, (label, filler) in tabs.items():
@@ -417,6 +447,96 @@ class Gui:
         self.scope_text.pack(fill="both", expand=True)
         self.scope_text.configure(state="disabled")
 
+    def _fill_forum_tab(self) -> None:
+        bar = ttk.Frame(self.forum_tab)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Label(bar, text="board:").pack(side="left")
+        self.board_var = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.board_var, width=24).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(bar, text="Open", command=self._open_board).pack(side="left")
+        ttk.Button(bar, text="Federate now", command=self._federate).pack(
+            side="left", padx=8
+        )
+        self.peer_count = ttk.Label(bar, text="")
+        self.peer_count.pack(side="right")
+
+        columns = ("author", "board", "body", "time")
+        self.forum_tree = ttk.Treeview(
+            self.forum_tab, columns=columns, show="headings", selectmode="browse"
+        )
+        for column, width in (
+            ("author", 200),
+            ("board", 140),
+            ("body", 460),
+            ("time", 170),
+        ):
+            self.forum_tree.heading(column, text=column)
+            self.forum_tree.column(column, width=width, anchor="w")
+        scroll = ttk.Scrollbar(
+            self.forum_tab, orient="vertical", command=self.forum_tree.yview
+        )
+        self.forum_tree.configure(yscrollcommand=scroll.set)
+        self.forum_tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="left", fill="y")
+
+        post_bar = ttk.Frame(self.forum_tab)
+        post_bar.pack(fill="x", pady=(8, 0))
+        ttk.Label(post_bar, text="post:").pack(side="left")
+        self.forum_body = tk.StringVar()
+        ttk.Entry(post_bar, textvariable=self.forum_body, width=60).pack(
+            side="left", padx=6
+        )
+        self.forum_post_btn = ttk.Button(
+            post_bar, text="Post", command=self._post_forum
+        )
+        self.forum_post_btn.pack(side="left")
+
+    def _open_board(self) -> None:
+        self._board = self.board_var.get().strip()
+        if self._board:
+            self._submit("forum_posts", self.controller.forum_posts, self._board)
+
+    def _federate(self) -> None:
+        if not self._guard():
+            return
+        self._submit("forum_sync", self.controller.forum_sync)
+
+    def _post_forum(self) -> None:
+        if not self._guard():
+            return
+        board, body = self._board, self.forum_body.get().strip()
+        if not board or not body:
+            self._error("a board and a body are both required")
+            return
+        self._submit("forum_post", self.controller.forum_post, board, body)
+
+    def _render_forum_boards(self, boards: list) -> None:
+        if boards:
+            self._board = boards[0]
+            self.board_var.set(boards[0])
+        self.peer_count.config(text=f"{len(boards)} board(s)")
+
+    def _render_forum_posts(self, posts: list) -> None:
+        self.forum_tree.delete(*self.forum_tree.get_children())
+        for record in posts:
+            self.forum_tree.insert(
+                "",
+                "end",
+                values=(
+                    (record.get("author") or "")[:16] + "…",
+                    record.get("board", ""),
+                    record.get("body", ""),
+                    record.get("created_at", ""),
+                ),
+            )
+        self._set_status(f"{len(posts)} post(s) on {self._board}")
+
+    def _render_forum_peers(self, peers: list) -> None:
+        allowed = sum(1 for p in peers if p.get("auto_sync"))
+        self.peer_count.config(text=f"{len(peers)} peer(s), {allowed} auto-sync")
+
     def _fill_audit_tab(self) -> None:
         columns = ("ts", "action", "operator", "target", "allowed", "result")
         self.audit_tree = ttk.Treeview(
@@ -487,6 +607,22 @@ class Gui:
             self._render_queue(payload)
         elif label == "audit":
             self._render_audit(payload)
+        elif label == "forum_boards":
+            self._render_forum_boards(payload)
+        elif label == "forum_posts":
+            self._render_forum_posts(payload)
+        elif label == "forum_peers":
+            self._render_forum_peers(payload)
+        elif label == "forum_follows":
+            self._set_status(f"{len(payload)} followed identities")
+        elif label == "forum_sync":
+            self._ok(
+                f"federated {payload.get('accepted', 0)} post(s) from "
+                f"{payload.get('peers', 0)} peer(s)"
+            )
+            self.refresh_forum()
+        elif label == "forum_post":
+            self._ok(f"posted to {payload.get('board', 'the board')}")
         elif label == "send":
             self._ok(f"queued for {payload.get('botid', 'bot')}")
         elif label == "runall":
@@ -625,9 +761,18 @@ class Gui:
             ("roster", self.controller.roster),
             ("queue", self.controller.queue),
             ("audit", self.controller.audit),
+            ("forum_boards", self.controller.forum_boards),
         ):
             self._submit(label, func)
         self.updated_label.config(text="refreshed just now")
+
+    def refresh_forum(self) -> None:
+        """Pull the board again after a post, without the whole refresh."""
+        board = getattr(self, "_board", None)
+        if board:
+            self._submit("forum_posts", self.controller.forum_posts, board)
+        self._submit("forum_peers", self.controller.forum_peers)
+        self._submit("forum_follows", self.controller.forum_follows)
 
     def _tick(self) -> None:
         if self.autorefresh_var.get():

@@ -14,6 +14,7 @@ from flask import Flask, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 from . import auth as auth_mod
+from . import forum as forum_mod
 from .audit import AuditLog
 from .botcomms import BotClient, close_pools
 from .config import Settings
@@ -286,19 +287,24 @@ def create_app(
         # The broadcast queue stays available to any bot, because it is meant to
         # reach every bot that polls.
         cmd, owner, seq = services.commands.lookup(bot_id, BROADCAST_KEY)
-        if owner == bot_id and services.scope.decide(bot_id).denied:
+        # The same decision /sendcmd used, which is roster-aware: a bot that
+        # registered from an in-scope address may be commanded by its
+        # identifier. Checking the identifier alone here refused a bot that had
+        # legitimately been sent a command.
+        decision = bot_target_decision(services, bot_id)
+        if owner == bot_id and decision.denied:
             record(
                 "getcmd_denied",
                 target=bot_id,
                 allowed=False,
                 result="out of scope",
-                detail=services.scope.decide(bot_id).reason,
+                detail=decision.reason,
             )
             return (
                 jsonify(
                     {
                         "error": "bot out of engagement scope",
-                        "reason": services.scope.decide(bot_id).reason,
+                        "reason": decision.reason,
                     }
                 ),
                 403,
@@ -499,6 +505,54 @@ def create_app(
         since = request.args.get("since", "")
         posts = services.forum.board_posts(name, since_hash=since)
         return jsonify({"board": name, "posts": posts})
+
+    @app.route("/forum/posts", methods=["POST"])
+    @auth_mod.require_auth
+    @rate_limited(services.command_limit, "forum-post")
+    def forum_post():
+        """Author a post as one of the identities this node holds.
+
+        Solving the proof of work happens here, in the request, so the operator
+        waits for the hash search. That is deliberate: it keeps the agent and the
+        dashboard from needing the private key at all.
+        """
+        if services.forum is None:
+            return jsonify({"error": "forum unavailable"}), 503
+        body = json_body()
+        try:
+            board = validate_board(body.get("board", ""))
+            text = body.get("body", "")
+            address = body.get("author", "")
+            if not isinstance(address, str):
+                address = ""
+        except ForumError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if not isinstance(text, str) or not text.strip():
+            return jsonify({"error": "a body is required"}), 400
+
+        identities = services.forum.list_identities()
+        if not identities:
+            return jsonify({"error": "no local identity to post as"}), 400
+        # Default to the first local identity; an explicit one must be ours.
+        chosen = address or identities[0]["address"]
+        if chosen not in {i["address"] for i in identities}:
+            return jsonify({"error": "that identity is not stored locally"}), 400
+        if len(text.encode("utf-8")) > forum_mod.MAX_POST_BYTES:
+            return jsonify({"error": "body too large"}), 400
+
+        try:
+            post = services.forum.author_post(
+                text,
+                chosen,
+                board=board,
+                difficulty=services.settings.forum_difficulty,
+            )
+        except ForumError as exc:
+            return jsonify({"error": str(exc)}), 400
+        record(
+            "forum_post", target=board, allowed=True, result=f"posted as {chosen[:12]}…"
+        )
+        return jsonify(post.as_dict)
 
     @app.route("/forum/peers")
     @auth_mod.require_auth

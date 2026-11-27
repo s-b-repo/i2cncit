@@ -235,9 +235,17 @@ def add_admin_subcommands(sub, parser) -> None:
     o_add = o.add_parser("add", help="create an operator account")
     o_add.add_argument("username")
     o_add.add_argument("--role", choices=("operator", "admin"), default="operator")
+    # A secret must never be argv: it is visible in /proc and in shell history.
+    # stdin or a 0600 file keeps it out of both, and prompting is the default.
     o_add.add_argument(
-        "--password",
-        help="password (default: prompt twice; never on the command line)",
+        "--password-stdin",
+        action="store_true",
+        help="read the password from stdin (for scripted use)",
+    )
+    o_add.add_argument(
+        "--password-file",
+        default="",
+        help="read the password from a file (mode 0600 recommended)",
     )
 
     o.add_parser("list", help="list operators")
@@ -252,7 +260,16 @@ def add_admin_subcommands(sub, parser) -> None:
 
     o_passwd = o.add_parser("passwd", help="change a password and end sessions")
     o_passwd.add_argument("username")
-    o_passwd.add_argument("--password", help="password (default: prompt twice)")
+    o_passwd.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="read the password from stdin",
+    )
+    o_passwd.add_argument(
+        "--password-file",
+        default="",
+        help="read the password from a file",
+    )
 
     o_totp = o.add_parser("totp", help="begin 2FA enrolment")
     o_totp.add_argument("username")
@@ -283,7 +300,16 @@ def add_admin_subcommands(sub, parser) -> None:
     d.add_parser("status", help="show the database and key state")
     d.add_parser("init", help="create a database and mint a master key")
     d_init = d.add_parser("rotate-master", help="re-wrap the data key")
-    d_init.add_argument("--key", default="", help="new master key (default: generate)")
+    d_init.add_argument(
+        "--key-stdin",
+        action="store_true",
+        help="read the new master key from stdin (default: generate one)",
+    )
+    d_init.add_argument(
+        "--key-file",
+        default="",
+        help="read the new master key from a file (default: generate one)",
+    )
     d.add_parser("rotate-dek", help="rotate the data key and re-encrypt")
     d.add_parser("finish-rotation", help="drop the previous data key")
     d.add_parser("rollback-rotation", help="abandon a rotation in progress")
@@ -400,7 +426,7 @@ def dispatch_operator(args, stores) -> int:
         return admin.cmd_operator_add(
             stores,
             args.username,
-            password=args.password or "",
+            password=admin.resolve_password(args),
             role=args.role,
         )
     if sub == "list":
@@ -413,7 +439,7 @@ def dispatch_operator(args, stores) -> int:
         return admin.cmd_operator_delete(stores, args.username)
     if sub == "passwd":
         return admin.cmd_operator_passwd(
-            stores, args.username, password=args.password or ""
+            stores, args.username, password=admin.resolve_password(args)
         )
     if sub == "totp":
         return admin.cmd_operator_totp(stores, args.username)
@@ -454,7 +480,7 @@ def dispatch_db(args, stores, settings) -> int:
     if sub == "init":
         return admin.cmd_db_init(stores, settings)
     if sub == "rotate-master":
-        return admin.cmd_db_rotate_master(stores, args.key)
+        return admin.cmd_db_rotate_master(stores, admin.resolve_key(args))
     if sub == "rotate-dek":
         return admin.cmd_db_rotate_dek(stores)
     if sub == "finish-rotation":

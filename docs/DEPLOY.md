@@ -59,10 +59,21 @@ docker compose exec i2cncit python3 cli.py token issue you ci --days 30
 The token is printed once. Store it wherever your automation reads it; the
 database holds only an argon2id digest.
 
-`operator add you --password <pw>` skips the prompt for scripted use, but the
-password then appears in the process list and in shell history, so prefer the
-prompt or `--password-file`-style input. `operator list` shows accounts, their
-role, last login and whether 2FA is active.
+Scripted use takes the password on stdin or from a file rather than as an
+argument, because an argument is readable from `/proc/<pid>/cmdline` and stays
+in shell history:
+
+```bash
+printf '%s' "$PASSWORD" | docker compose exec -T i2cncit \
+  python3 cli.py operator add you --role admin --password-stdin
+
+docker compose exec i2cncit python3 cli.py operator add you \
+  --password-file /run/secrets/password
+```
+
+Passing both `--password-stdin` and `--password-file` is refused, as is
+`--password-stdin` on a terminal (it would just block). `operator list` shows
+accounts, their role, last login and whether 2FA is active.
 
 ## 4. Bind address and TLS
 
@@ -114,6 +125,8 @@ The new key is printed so you can put it in `.env`:
 
 ```bash
 docker compose exec i2cncit python3 cli.py db rotate-master
+# or, to supply the new key rather than have one generated:
+python3 cli.py db rotate-master --key-file /run/secrets/master
 ```
 
 Rotate the data key, which re-encrypts every secret. The new key becomes

@@ -19,7 +19,7 @@
 | `gui.py` | Local operator GUI launcher (`python3 gui.py`) |
 | `examplebotforvictim.py` | Reference agent |
 | `Dockerfile`, `docker-compose.yml`, `.env.example`, `docs/DEPLOY.md` | containerised deployment |
-| `tests/` | 327 unit tests |
+| `tests/` | 361 unit tests |
 
 Every C2 server can **share its bot roster with other C2 servers** by
 publishing a `.txt` file through I2P's `i2psnark` and handing out the magnet
@@ -178,6 +178,7 @@ the same token.
 | GET | `/forum/peers` | yes | The peers this node may pull from |
 | GET | `/forum/follows` | yes | Identities this node accepts posts from |
 | POST | `/forum/sync` | yes | Pull from every auto-sync peer now |
+| POST | `/forum/posts` | yes | Author a post as one of this node's identities |
 | POST | `/register` | yes | Agent check-in; records bot id and dialable address |
 | POST | `/sendcmd` | yes | Queue a command for one bot |
 | POST | `/runall` | yes | Queue a command for **every** bot |
@@ -257,8 +258,9 @@ python3 gui.py --refresh 30                  # poll every 30s (default 10)
 ```
 
 Tabs: **Bots** (roster, live state, scope flag), **Commands** (send / queue for
-all / push now / clear), **Queue**, **Scope** (engagement in force), **Audit**
-(recent records, denials highlighted).
+all / push now / clear), **Board** (read a board, post to it, federate now),
+**Queue**, **Scope** (engagement in force), **Audit** (recent records, denials
+highlighted).
 
 How it handles the governance rules:
 
@@ -469,7 +471,7 @@ Two hot paths got measurably cheaper, and neither changes who gets contacted:
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 327 tests, no sockets needed
+python3 -m unittest discover -s tests -v     # 361 tests, no sockets needed
 ruff check .                                 # lint
 ```
 

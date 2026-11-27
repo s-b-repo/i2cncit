@@ -306,6 +306,42 @@ class AuditTests(Base):
         self.assertNotIn(TOKEN, log)
 
 
+class GetcmdScopeTests(Base):
+    """A registered bot may fetch; an out-of-scope one may not."""
+
+    def test_a_registered_bot_fetches_its_own_command(self) -> None:
+        # The bug this guards: /getcmd checked the identifier while /sendcmd
+        # checked the roster, so a bot that registered from an in-scope address
+        # could be sent a command and then refused it.
+        bot = "lab-host_0a1b2c3d4e"
+        response = self.client.post(
+            "/sendcmd", json={"botid": bot, "cmd": "whoami"}, headers=AUTH
+        )
+        self.assertEqual(response.status_code, 200)
+        fetched = self.client.get(f"/getcmd/{bot}", headers=AUTH)
+        self.assertEqual(fetched.status_code, 200)
+        self.assertEqual(fetched.get_json()["cmd"], "whoami")
+
+    def test_a_queued_command_for_an_out_of_scope_bot_is_refused(self) -> None:
+        self.services.commands.set("evil-host_1", "secret-payload")
+        response = self.client.get("/getcmd/evil-host_1", headers=AUTH)
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn("secret-payload", response.get_data(as_text=True))
+
+    def test_an_unknown_bot_gets_an_empty_command_not_a_403(self) -> None:
+        # Nothing is queued for it, so there is nothing to leak and the bot
+        # should be able to poll without an error.
+        response = self.client.get("/getcmd/never-heard-of", headers=AUTH)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["cmd"], "")
+
+    def test_the_broadcast_queue_is_reachable_by_any_bot(self) -> None:
+        self.client.post("/runall", json={"cmd": "ipconfig"}, headers=AUTH)
+        response = self.client.get("/getcmd/any-bot-at-all", headers=AUTH)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["cmd"], "ipconfig")
+
+
 class HeartbeatTests(Base):
     def test_heartbeat_reports_out_of_scope_entries(self) -> None:
         (self.base / "bots.txt").write_text("10.0.0.5\n10.9.9.9\n", encoding="utf-8")

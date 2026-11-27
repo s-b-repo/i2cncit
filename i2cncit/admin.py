@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .crypto import CryptoError, KeyManager, generate_master_key
@@ -64,6 +65,77 @@ def require_master_key(stores: LocalStores) -> KeyManager:
             "C2_MASTER_KEY_FILE or C2_MASTER_PASSPHRASE."
         )
     return stores.keys
+
+
+def read_secret_file(path: str, what: str) -> str:
+    """A secret from a file. Trailing newlines are stripped, nothing else."""
+    try:
+        value = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise AdminError(f"could not read {what} file: {exc}") from exc
+    value = value.strip("\n").rstrip("\r").strip()
+    if not value:
+        raise AdminError(f"{what} file is empty")
+    return value
+
+
+def read_secret_stdin(what: str) -> str:
+    """A secret piped on stdin, so it never reaches argv or history."""
+    value = sys.stdin.readline().strip()
+    if not value:
+        raise AdminError(f"no {what} on stdin")
+    return value
+
+
+def _one_of(stdin_flag: bool, path_value: str, stdin_name: str, file_name: str) -> None:
+    """Refuse two ways of supplying the same secret at once.
+
+    Left as is, one silently wins and the operator believes the value they
+    checked in the file was the one used.
+    """
+    if stdin_flag and path_value:
+        raise AdminError(f"pass either {stdin_name} or {file_name}, not both")
+    if stdin_flag and sys.stdin.isatty():
+        raise AdminError(
+            f"{stdin_name} reads from a pipe, but stdin is a terminal. "
+            f"Use a pipe, or pass {file_name}, or omit both to be prompted."
+        )
+
+
+def resolve_password(args) -> str:
+    """The password for `operator add` / `operator passwd`.
+
+    Order, and why: stdin or a file first, because both keep the secret out of
+    the process table; the interactive prompt otherwise; and never the
+    environment, because a long-lived C2_TOKEN or MASTER_KEY is the wrong place
+    for a human's password.
+    """
+    _one_of(
+        getattr(args, "password_stdin", False),
+        getattr(args, "password_file", ""),
+        "--password-stdin",
+        "--password-file",
+    )
+    if getattr(args, "password_stdin", False):
+        return read_secret_stdin("password")
+    if getattr(args, "password_file", ""):
+        return read_secret_file(args.password_file, "password")
+    return prompt_password()
+
+
+def resolve_key(args) -> str:
+    """The master key for `db rotate-master`, or "" to generate a fresh one."""
+    _one_of(
+        getattr(args, "key_stdin", False),
+        getattr(args, "key_file", ""),
+        "--key-stdin",
+        "--key-file",
+    )
+    if getattr(args, "key_stdin", False):
+        return read_secret_stdin("master key")
+    if getattr(args, "key_file", ""):
+        return read_secret_file(args.key_file, "master key")
+    return ""
 
 
 def prompt_password() -> str:
