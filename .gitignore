@@ -6,12 +6,22 @@ htmlcov/
 __pycache__/
 *.py[cod]
 
-# Operator state: c2_ips.json holds the addresses of your own C2 servers and
-# must never end up in a public repository.
+# --- Engagement / operator state: never commit any of this -----------------
+
+# c2_ips.json holds the addresses of your own C2 servers.
 c2_ips.json
 
-# Partially downloaded peer rosters.
-shared_bots/*.part
+# scope.json names the client, the authorised targets and the person who
+# signed off on the engagement. It is client data, not source code.
+scope.json
 
-# Local uncommitted overrides.
+# The audit trail records what was run against which host.
+audit.log
+
+# Peer rosters downloaded from torrents, and any local overrides.
+shared_bots/*.part
 magnet_links.txt
+
+# Local TLS material.
+*.pem
+*.key

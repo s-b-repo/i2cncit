@@ -2,8 +2,7 @@
 
 This document describes how to operate `i2cncit` defensively and what it
 deliberately does **not** protect against. It assumes an authorized red-team or
-research deployment: infrastructure you own or have written permission to run
-on.
+pentest engagement: infrastructure you own or have written permission to run on.
 
 ## 1. Trust model
 
@@ -11,27 +10,28 @@ on.
 | --- | --- |
 | Operator → server | Who ever holds `C2_TOKEN`. |
 | Server → agent | Who ever holds the same `C2_TOKEN`. |
-| C2 → C2 (I2P roster sharing) | **Nobody.** Peer files and magnet links are hostile input. |
-| Agent → server (registration) | The authenticated token holder. Addresses are validated. |
+| C2 ↔ C2 (I2P roster sharing) | **Nobody.** Peer files and magnet links are hostile input. |
+| Agent → server (registration) | The authenticated token holder, **and only if the address it comes from is in the engagement scope.** |
 
-The single most important property: **the token is the root of trust.** It is
-shared, static, and grants command execution on every bot. Protect it
-accordingly (see §3).
+The token is the root of trust and the engagement scope is the root of
+authorization. One defines *who may operate the tool*; the other defines
+*which hosts it is allowed to touch*. Neither implies the other.
 
 ## 2. Defaults
 
-What the software does with no configuration at all, so you know what you are
-changing before you change it:
+What the software does with no configuration, so you know what you are changing
+before you change it:
 
 | Control | Default | Effect |
 | --- | --- | --- |
-| Bind address | `127.0.0.1` | No token configured ⇒ the server refuses to expose control endpoints publicly, unless `C2_ALLOW_INSECURE=1`. |
+| Bind address | `127.0.0.1` | A tokenless server refuses to expose control endpoints publicly, unless `C2_ALLOW_INSECURE=1`. |
 | Authentication | off | No `C2_TOKEN` ⇒ no auth. Set `C2_TOKEN` (or `C2_TOKEN_FILE`) for any non-local use. |
-| TLS | off | Plain HTTP commands. Set `C2_TLS_CERT`/`C2_TLS_KEY` or front it with a TLS reverse proxy. |
-| Outbound to bots | public IPs, ports 80/8080 | Roster entries pointing at private, loopback, link-local, or cloud-metadata addresses are refused unless `C2_ALLOW_PRIVATE_TARGETS=1`. |
+| Engagement scope | **required** | No usable scope file ⇒ outbound calls are refused (fail closed), not allowed. |
+| Audit trail | on | `audit.log`, flushed per record, rotated at ~5 MB. |
+| TLS | off | Plain HTTP commands. Set `C2_TLS_CERT`/`C2_TLS_KEY` or use a TLS reverse proxy. |
+| Outbound to bots | public IPs, ports 80/8080 | Private, loopback, link-local and cloud-metadata addresses are refused unless `C2_ALLOW_PRIVATE_TARGETS=1`. |
 | Body size | 64 KB | Larger bodies get `413`. |
 | Rate limits | 20/min commands, 120/min polls per client | `429` with `Retry-After`. |
-| Logging | INFO | To stdout. |
 | Command output | agent stdout | See `BOT_REDACT_OUTPUT`. |
 
 `0.0.0.0` with a token is *allowed*, because the operator has then explicitly
@@ -40,78 +40,99 @@ opted into remote exposure.
 ## 3. Before an engagement
 
 1. **Generate the token out of band**: `python3 -c "import secrets;print(secrets.token_urlsafe(32))"`.
-2. **Distribute it by a channel that is not the C2 channel** (not the magnet
-   link, not the agent registry, not the repository).
-3. **Run the server where you can firewall it.** `C2_HOST=127.0.0.1` plus an
-   SSH tunnel is the safest default; if you must expose it, use `C2_TLS_CERT`
-   / `C2_TLS_KEY` or a TLS-terminating reverse proxy in front of it.
-4. **Keep `c2_ips.json` out of git** (the repo ignores it) and out of any
-   artifact you share.
-5. **Set `BOT_ALLOWED_C2`** on agents when a push channel is planned, so a bot
+2. **Write the scope file first**, before you add a single bot. Scope is what
+   makes the difference between an authorized test and a compromise.
+3. **Distribute the token by a channel that is not the C2 channel** — not the
+   magnet link, not the agent registry, not the repository.
+4. **Run the server where you can firewall it.** `C2_HOST=127.0.0.1` plus an SSH
+   tunnel is the safest default; if you must expose it, use TLS or a
+   TLS-terminating reverse proxy in front of it.
+5. **Keep `c2_ips.json` and `scope.json` out of git** (the repo ignores
+   `c2_ips.json`; the scope file contains client and contact data, so treat it
+   the same way) and out of anything you share.
+6. **Set `BOT_ALLOWED_C2` on agents** when a push channel is planned, so a bot
    only executes pushes from the exact C2 addresses you control.
-6. **Skim `shared_bots/` contents** before joining a peer torrent. Anything in
-   there is attacker-controlled; the address policy exists for a reason.
+7. **Skim `shared_bots/` contents** before joining a peer torrent. Anything in
+   there is attacker-controlled.
 
 ## 4. What peer-controlled data can do to you
 
 A shared roster file can contain:
 
-- **Arbitrary addresses.** Each one is dialled on `/ping` and `/run`. Requests
-  are restricted to allowlisted ports (`C2_ALLOWED_PORTS`), and loopback,
-  link-local, multicast, and reserved addresses are rejected at dial time —
-  which is what stops a shared roster from pulling cloud metadata or probing
-  the operator's own network. That protection is bypassed only if you set
-  `C2_ALLOW_PRIVATE_TARGETS=1`.
-- **Very large files / rosters.** Shared files are skipped above 2 MB, lines
-  above 512 bytes are dropped, and rosters are capped at `C2_MAX_BOTS`.
-- **Junk identifiers.** Anything that reaches the roster has to match
-  `^[A-Za-z0-9_][A-Za-z0-9_.:\-]{0,254}$`, so no paths, no newlines, no
-  control characters.
+* **Arbitrary addresses.** Each one is dialled on `/ping` and `/run`. Outbound
+  calls are restricted to allowlisted ports and public addresses, so a shared
+  roster cannot reach `169.254.169.254`, `127.0.0.1`, or your own RFC1918
+  network. That protection is bypassed only by setting
+  `C2_ALLOW_PRIVATE_TARGETS=1` — which you need for a purely internal lab, and
+  which you should not set on a C2 that joins unknown peers.
+* **Very large files or rosters.** Peer files are skipped above
+  `C2_MAX_SHARED_FILE`, lines above `C2_MAX_LINE` are dropped, and rosters are
+  capped at `C2_MAX_BOTS`.
+* **Junk identifiers.** Anything that reaches the roster has to match
+  `^[A-Za-z0-9_][A-Za-z0-9_.:\-]{0,254}$`, so no paths, no newlines, no control
+  characters.
+* **Bots that report out-of-scope addresses.** Registration is scope-checked;
+  a bot reporting an address outside the engagement is refused with 403 and
+  recorded.
 
-If you join peers you do not control, consider a dedicated, network-isolated
-C2 instance rather than your primary one.
+If you join peers you do not control, use a dedicated, network-isolated C2
+instance rather than your primary one.
 
-## 5. Deployment hardening checklist
+## 5. What the scope does *not* stop
 
-- [ ] `C2_TOKEN` generated and stored outside the repo; `C2_TOKEN_FILE` used,
-      `0600` and rotated after engagements.
+* It does **not** stop you from writing a scope file that is too broad. Review
+  it: `cli.py scope` prints the named targets and ranges in force.
+* It does **not** stop an authorized host in scope from being used as a pivot
+  beyond it. Commands run inside the engagement; lateral movement is not
+  re-scoped.
+* It does **not** apply to `/runall` by bot id alone: a command queued for `*`
+  reaches every bot that polls, including any that registered before the scope
+  changed. Clear the queue and re-import scope when an engagement changes.
+
+## 6. Deployment hardening checklist
+
+- [ ] `C2_TOKEN` generated and stored outside the repo; `C2_TOKEN_FILE` used
+      with mode `0600`, and rotated after engagements.
+- [ ] `scope.json` written, reviewed, and reviewed again before the final run.
+- [ ] `C2_OPERATOR` set so the audit trail names you.
 - [ ] `C2_HOST` bound to what is actually needed; `0.0.0.0` only behind TLS and
       a firewall.
 - [ ] TLS enabled, or the C2 is reachable only via tunnel/reverse proxy.
 - [ ] `C2_ALLOWED_PORTS` reduced to what the agents actually use
       (`80,8080` is only the default).
-- [ ] `C2_ALLOW_PRIVATE_TARGETS` left off unless bots genuinely live on private
-      ranges.
-- [ ] `C2_RATE_COMMANDS` / `C2_RATE_POLLS` tuned for the number of agents.
+- [ ] `C2_ALLOW_PRIVATE_TARGETS` off unless bots genuinely live on private
+      ranges — and never on a box that joins unknown peers.
+- [ ] `C2_RATE_COMMANDS` / `C2_RATE_POLLS` sized for the number of agents.
 - [ ] `C2_MAX_BOTS` sized for the engagement (bounds memory and file writes).
-- [ ] Agents receive `BOT_ALLOWED_C2` and `BOT_REDACT_OUTPUT` as appropriate.
+- [ ] Agents given `BOT_ALLOWED_C2`, `BOT_REDACT_OUTPUT` and `BOT_MAX_CONCURRENT`.
 - [ ] `pcnc.py` is **not** the production deployment story. Flask's dev server
-      is convenient; prefer a WSGI server (e.g. gunicorn/uvicorn) plus TLS for
-      anything that lives longer than an exercise.
+      is convenient; prefer a WSGI server (gunicorn/uwsgi) plus TLS for anything
+      that lives longer than an exercise.
 - [ ] Logs handled as sensitive: they contain bot ids and addresses.
 
-## 6. Known limitations / not protected
+## 7. Known limitations / not protected
 
-- **Bearer-token replay.** The token travels in every request. With no TLS, it
-  is visible on the wire (which is why `EXAMPLE.md` walks through TLS). It is
-  compared in constant time.
+- **Bearer-token replay.** The token travels in every request. With no TLS it
+  is visible on the wire; it is compared in constant time.
 - **No per-agent credentials.** Every agent knows the same secret, so a
-  compromised agent impersonates the C2 to other agents, and a leaked token
-  yields the whole fleet.
+  compromised agent can impersonate the C2 to other agents, and one leaked
+  token yields the whole fleet.
 - **No command output relay.** Output is written to the agent's stdout only.
-  There is deliberately no HTTP endpoint that would let another holder of the
-  token read what ran where.
+  There is deliberately no HTTP endpoint that lets another token holder read
+  what ran where.
 - **Plain HTTP transport** by default. Integrity and confidentiality are TLS's
-  job, and TLS is opt-in at the C2, with no protection for agent→C2 or
-  C2→agent traffic except the token.
+  job, and TLS is opt-in at the C2, with no protection for agent→C2 or C2→agent
+  traffic other than the token.
 - **I2P torrent sharing is anonymous routing, not content authentication.**
   Peer rosters are hostile input by definition (see §4).
-- **The reference agent uses `cmd.exe` / `powershell.exe`** and no sandboxing:
+- **The reference agent uses `cmd.exe` / `powershell.exe`** with no sandboxing:
   commands run with the privileges of whoever started it, and `/run` executes
   whatever the server pushes.
+- **The audit trail is append-only, not tamper-proof.** A local root user can
+  rewrite it. Use `C2_AUDIT_FSYNC=1` and ship records off-box if the trail is
+  evidence.
 
-## 7. Reporting a vulnerability
+## 8. Reporting a vulnerability
 
 Open a private report with the maintainer (GitHub private vulnerability
 reporting on this repository). Include the affected file, the payload, and the
-version. Please give a reasonable window before public disclosure.

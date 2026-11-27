@@ -1,31 +1,46 @@
 # i2cncit — C2 server over I2P with bot sharing via magnet torrents
 
-> **Authorized use only.** This is a red-team / research tool. Run it only on
-> hosts you own or have written permission to operate on. See
-> [SECURITY.md](SECURITY.md) for the threat model, defaults, and how to
-> harden a deployment.
+> **Authorized use only.** This is a red-team / pentest tool. Run it only on
+> hosts you own or have written permission to operate on. Scope enforcement and
+> the audit trail are built in — read [SECURITY.md](SECURITY.md) for the threat
+> model and the hardening checklist.
 
 ---
 
 ## What this is
 
-`i2cncit` is a small command-and-control framework with three components:
+`i2cncit` is a command-and-control framework with three components:
 
-| File | Role |
+| Path | Role |
 | --- | --- |
-| `pcnc.py` | The control server. Keeps the bot roster, serves commands, and syncs peer rosters over I2P. |
-| `cli.py` | Operator CLI. Talks to `pcnc.py` over HTTP. |
-| `examplebotforvictim.py` | Reference agent. Polls for commands, exposes `/ping` and `/run`. |
-| `tests/test_pcnc.py` | Test suite for the HTTP surface. |
+| `i2cncit/` | The framework: control server, storage, scope, audit, I2P, CLI |
+| `pcnc.py` | Server launcher (`python3 pcnc.py`, or `python3 -m i2cncit`) |
+| `cli.py` | Operator CLI launcher (`python3 cli.py <command>`) |
+| `examplebotforvictim.py` | Reference agent |
+| `tests/` | 119 unit tests |
 
-Every C2 server can also **share its bot roster with other C2 servers** by
+Every C2 server can **share its bot roster with other C2 servers** by
 publishing a `.txt` file through I2P's `i2psnark` and handing out the magnet
-link. Each server merges those peer rosters into its own `bots.txt`, so a bot
-discovered by one operator becomes visible to the others. There is no central
-authority and no registration.
+link; each server merges those peer rosters into its own `bots.txt`. There is no
+central authority and no registration.
 
-Versions and changelog are produced by [Release Please](.github/copilot-instructions.md);
-commit messages must follow Conventional Commits.
+Package layout:
+
+```
+i2cncit/
+├── config.py      settings, loaded and validated from the environment
+├── errors.py      exception hierarchy
+├── validation.py  input validation + the outbound-URL policy
+├── storage.py     atomic writes, cached roster and command stores
+├── auth.py        bearer-token authentication
+├── ratelimit.py   bounded rolling-window rate limiting
+├── scope.py       engagement scope enforcement
+├── audit.py       append-only operator audit log
+├── botcomms.py    authenticated, retrying bot calls
+├── i2p.py         I2P router console integration
+├── app.py         Flask application factory and start-up
+└── cli.py         operator CLI
+```
 
 ---
 
@@ -35,206 +50,315 @@ commit messages must follow Conventional Commits.
 # 1. dependencies
 pip3 install flask requests
 
-# 2. start I2P (only needed for roster sharing) and its web console
-#    http://127.0.0.1:7657/i2psnark/
+# 2. declare the engagement (see "Engagement scope" below)
+cat > scope.json <<'JSON'
+{
+  "engagement": {"id": "PT-2026-0042", "client": "Acme",
+                 "authorized_by": "you@acme", "expires": "2026-12-31"},
+  "targets": ["10.0.0.5", "edge.acme.example.com"],
+  "ranges": ["10.0.0.0/24"]
+}
+JSON
+chmod 600 scope.json
 
 # 3. run the server and read the token once
 export C2_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-python3 pcnc.py            # http://127.0.0.1:8080
+export C2_ALLOW_PRIVATE_TARGETS=1        # if your bots live on RFC1918 ranges
+python3 pcnc.py                          # http://127.0.0.1:8080
 
-# 4. in a second terminal, drive it with the CLI
-C2_TOKEN="$C2_TOKEN" python3 cli.py
+# 4. drive it with the CLI
+C2_TOKEN="$C2_TOKEN" python3 cli.py --target 10.0.0.5 status
 ```
 
-The generated token is the shared secret between the server, the CLI, and every
+The generated token is the shared secret between the server, the CLI and every
 agent. **There is no default token and no recovery path** — if you lose it,
 generate a new one and update the agents.
 
-A full worked example, including roster sharing, lives in
+A worked example with curl equivalents lives in
 [`docs/EXAMPLES.md`](docs/EXAMPLES.md).
 
 ---
 
-## Project layout
+## Engagement scope
 
-```
-.
-├── pcnc.py                  # control server (HTTP API)
-├── cli.py                   # operator CLI
-├── examplebotforvictim.py   # reference agent
-├── tests/
-│   └── test_pcnc.py         # tests for the server API
-├── SECURITY.md              # threat model, defaults, hardening
-├── docs/
-│   └── EXAMPLES.md          # worked example + curl reference
-├── bots.txt                 # merged roster (local + peers), managed by the server
-├── commands.json            # queued commands, keyed by bot id or "*"
-├── magnet_links.txt         # peer magnet links to join shared torrents
-├── shared_bots/             # peer rosters downloaded by i2psnark
-└── c2_ips.json              # C2 targets used by the CLI (git-ignored)
+This is the feature that distinguishes a pentest framework from an unconstrained
+C2: a scope file states which hosts are authorised, and the server refuses to
+dial, register or command anything outside it.
+
+```json
+{
+  "engagement": {
+    "id": "PT-2026-0042",
+    "client": "Acme",
+    "authorized_by": "jane@acme",
+    "expires": "2026-12-31",
+    "notes": "Internal perimeter test."
+  },
+  "targets": ["10.0.0.5", "edge.acme.example.com", "gateway.b32.i2p"],
+  "ranges": ["10.0.0.0/24", "2001:db8::/32"]
+}
 ```
 
-`bots.txt`, `commands.json`, `shared_bots/`, `magnet_links.txt` and
-`c2_ips.json` are **generated or operator state**. They are created on first
-run; do not hand-edit them while the server is running (the background sync
-loop rewrites `bots.txt` and will drop manual edits).
+* `targets` match exactly and may be hostnames or I2P destinations.
+* `ranges` are CIDR blocks.
+* `engagement.expires` is honoured.
+
+What it enforces:
+
+* A bot that registers **from an address outside the scope is refused with 403**
+  and recorded in the audit trail. This is what keeps an unauthorised host off
+  the roster.
+* `/broadcast` and `/heartbeat` skip out-of-scope entries and report them under
+  `out_of_scope`.
+* An out-of-scope target of any kind is refused at dial time by
+  `build_target_url`, and never reached with a socket.
+
+**The default is fail closed**: with `C2_SCOPE_REQUIRED=1` (the default) and no
+usable scope file, outbound calls are refused rather than silently allowed,
+because an unscoped C2 is how out-of-scope testing happens by accident. The
+scope file is re-read whenever it changes, so an engagement can be updated
+without a restart.
+
+---
+
+## Audit trail
+
+Every state-changing or command-dispatching action appends one JSON line to
+`audit.log`:
+
+```json
+{"ts": "2026-11-27T09:15:22.104Z", "action": "sendcmd", "operator": "unit-test",
+ "target": "lab-pc_0a1b2c3d4e", "scope_allowed": true, "result": "queued", "detail": "7 bytes"}
+```
+
+Each record names the operator (a stable handle for the token — never the token
+itself), the target, and whether scope allowed it. Denied actions are recorded
+as `scope_allowed: false`. Read it with `cli.py audit`, or query `/audit`.
+`C2_AUDIT_FSYNC=1` fsyncs each record; the log is rotated automatically when it
+exceeds ~5 MB.
 
 ---
 
 ## HTTP API
 
 All endpoints except `GET /` require `Authorization: Bearer $C2_TOKEN`
-(or the `X-Auth-Token` header). The server also authenticates itself to the
-agents with the same token, so a stolen token grants both directions.
+(or the `X-Auth-Token` header). The server authenticates itself to agents with
+the same token.
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| GET | `/` | no | Liveness probe. Reports whether auth is required. |
-| GET | `/bots` | yes | Merged roster: local `bots.txt` + `shared_bots/*.txt`. |
-| GET | `/check` | yes | Status: I2P reachable, magnet file, roster size. |
-| GET | `/heartbeat` | yes | Concurrent `GET /ping` of every roster entry. |
-| GET | `/queue` | yes | Which commands are queued. |
-| GET | `/getcmd/<botid>` | yes | Command queued for a bot, plus a change id. |
-| POST | `/register` | yes | Agent check-in; records bot id and dialable address. |
-| POST | `/sendcmd` | yes | Queue a command for one bot. |
-| POST | `/runall` | yes | Queue a command for **every** bot. |
-| POST | `/broadcast` | yes | Push a command to all live bots **now**. |
-| POST | `/clearcmd` | yes | Drop a queued command (`botid` or `"*"`). |
+| GET | `/` | no | Liveness probe |
+| GET | `/check` | yes | Status: I2P, magnets, roster, scope, engagement |
+| GET | `/bots` | yes | Merged roster |
+| GET | `/scope` | yes | Engagement scope and whether it loaded |
+| GET | `/audit` | yes | Audit trail (`?limit=`) |
+| GET | `/heartbeat` | yes | Concurrent `/ping` of in-scope bots |
+| GET | `/queue` | yes | Which commands are queued |
+| GET | `/getcmd/<botid>` | yes | Command for a bot, plus a change id |
+| POST | `/register` | yes | Agent check-in; records bot id and dialable address |
+| POST | `/sendcmd` | yes | Queue a command for one bot |
+| POST | `/runall` | yes | Queue a command for **every** bot |
+| POST | `/broadcast` | yes | Push a command to all live in-scope bots now |
+| POST | `/clearcmd` | yes | Drop a queued command (`botid` or `"*"`) |
 
-`/getcmd/<botid>` returns JSON:
+`/getcmd/<botid>` returns:
 
 ```json
-{"botid": "host_abc", "cmd": "whoami", "owner": "host_abc", "id": "host_abc:2"}
+{"botid": "lab-pc_0a1b2c3d4e", "cmd": "whoami", "owner": "lab-pc_0a1b2c3d4e", "id": "lab-pc_0a1b2c3d4e:2"}
 ```
 
 `id` changes every time the command is re-queued, so an agent can distinguish
-"no command" from "same command again". An unknown bot id returns
-`{"cmd": ""}`, and a command addressed to `*` applies to every bot until it is
-overridden per bot or cleared.
+"no command" from "the same command again". A command addressed to `*` applies
+to every bot until it is overridden per bot or cleared.
 
-The agent's `/run` and `/ping` endpoints require the same bearer token and can
-additionally be restricted to specific C2 addresses with `BOT_ALLOWED_C2`.
+Out-of-scope requests return **403** with a `reason`; rate-limited ones return
+**429** with `Retry-After`.
 
 ### `commands.json`
 
 ```json
 {
-  "commands": {
-    "host_abc": "whoami",
-    "*": "ipconfig /all"
-  },
-  "seq": {"host_abc": 2, "*": 1}
+  "commands": {"lab-pc_0a1b2c3d4e": "whoami", "*": "ipconfig /all"},
+  "seq": {"lab-pc_0a1b2c3d4e": 2, "*": 1}
 }
 ```
 
-The server migrates the legacy flat `{"botid": "cmd"}` file automatically on
-first read, and treats a file it cannot parse as empty rather than crashing.
+The legacy flat `{"botid": "cmd"}` form is migrated automatically, and a file
+that cannot be parsed is treated as empty rather than crashing the server.
+
+---
+
+## CLI
+
+The interactive menu is gone in favour of subcommands, which is what you
+actually want mid-engagement — and it makes the audit trail meaningful because
+every action names its target.
+
+```bash
+python3 cli.py --target 10.0.0.5 status      # server + engagement status
+python3 cli.py bots                          # merged roster
+python3 cli.py heartbeat                     # ping the in-scope bots
+python3 cli.py scope                         # engagement scope
+python3 cli.py queue                         # queued commands
+python3 cli.py send <botid> "ps:Get-Date"    # queue a command for one bot
+python3 cli.py runall "whoami"               # queue for every bot
+python3 cli.py push "hostname"               # push to live bots now
+python3 cli.py clear <botid>                 # drop a queued command
+python3 cli.py audit --limit 50              # audit trail
+python3 cli.py targets add 10.0.0.6          # saved targets (c2_ips.json)
+python3 cli.py anything --json               # machine-readable output
+```
+
+Targets are stored in `c2_ips.json`, which is git-ignored on purpose and written
+with mode `0600`. If the target carries a port (`10.0.0.5:8080`) that port is
+used; otherwise `C2_PORT` is. An I2P destination is dialled through
+`--i2p-proxy` (default `http://127.0.0.1:4444`).
 
 ---
 
 ## Configuration
 
-Anything with a default is optional; anything marked **required for exposure**
-must be set before the server listens on anything other than `127.0.0.1`.
+Anything with a default is optional.
 
-### Server (`pcnc.py`)
+### Server
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `C2_HOST` | `127.0.0.1` | Bind address. `0.0.0.0`/`::` without a token is refused. |
 | `C2_PORT` | `8080` | Listen port. |
-| `C2_TOKEN` | unset | Shared secret. **Required to expose the server.** |
+| `C2_TOKEN` | unset | Shared secret. **Required for any remote use.** |
 | `C2_TOKEN_FILE` | unset | Read the token from a file instead. |
-| `C2_ALLOW_INSECURE` | off | Escape hatch to bind publicly without a token. |
-| `C2_TLS_CERT`, `C2_TLS_KEY` | unset | Serve HTTPS. Use in addition to `C2_TOKEN`, never instead. |
+| `C2_OPERATOR` | `unknown` | Name recorded in the audit trail. |
+| `C2_ALLOW_INSECURE` | off | Bind publicly without a token (never in prod). |
+| `C2_TLS_CERT`, `C2_TLS_KEY` | unset | Serve HTTPS. Use in addition to `C2_TOKEN`. |
+| `C2_SCOPE_FILE` | `./scope.json` | Engagement scope file. |
+| `C2_SCOPE_REQUIRED` | `1` | Fail closed when no scope is loaded. |
+| `C2_AUDIT_FILE` | `./audit.log` | Audit trail destination. |
+| `C2_AUDIT_ENABLED` | `1` | Set 0 to disable the trail. |
+| `C2_AUDIT_FSYNC` | off | fsync each audit record. |
 | `C2_I2P_ROUTER` | `http://127.0.0.1:7657` | Router console base URL. |
-| `C2_SYNC_INTERVAL` | `60` | Seconds between roster sync passes. |
-| `C2_ALLOW_PRIVATE_TARGETS` | off | Allow dialling private/loopback/cloud-metadata addresses. |
+| `C2_I2P_HTTP_PROXY` | `http://127.0.0.1:4444` | Proxy used for `.i2p` bots. |
+| `C2_I2P_ROUTER_AUTH` | unset | `Basic` credential for a protected console. |
+| `C2_I2P_SYNC_INTERVAL` | `60` | Seconds between sync passes. |
+| `C2_I2P_WAIT_READY` | `10` | Seconds to wait for a usable router at startup. |
 | `C2_ALLOWED_PORTS` | `80,8080` | Ports the server may dial on a bot. |
-| `C2_MAX_BOTS` | `50000` | Roster cap; extra entries are dropped and logged. |
-| `C2_CMD_MAX_LEN` | `4096` | Maximum command length. |
-| `C2_BODY_MAX_BYTES` | `65536` | Maximum request body size (= 413 above it). |
+| `C2_ALLOW_PRIVATE_TARGETS` | off | Allow private/loopback/cloud-metadata addresses. |
+| `C2_REGISTER_REMOTE_ADDR` | `1` | Use the socket peer as a bot's address. |
+| `C2_HTTP_TIMEOUT` | `5` | Per-request timeout, seconds. |
+| `C2_BOT_RETRIES` | `1` | Retries per bot call on 5xx or transport errors. |
+| `C2_BOT_BACKOFF` | `0.5` | Base multiplier for retry backoff. |
+| `C2_BOT_WORKERS` | `16` | Shared worker pool size. |
 | `C2_RATE_COMMANDS` | `20` | `/min` per client on command endpoints. |
 | `C2_RATE_POLLS` | `120` | `/min` per client on `/getcmd`, `/register`, `/heartbeat`. |
-| `C2_BOT_FILE`, `C2_COMMAND_FILE`, `C2_SHARED_DIR`, `C2_MAGNET_FILE` | `bots.txt`, `commands.json`, `shared_bots/`, `magnet_links.txt` | File locations. |
+| `C2_MAX_BOTS` | `50000` | Roster cap. |
+| `C2_MAX_SHARED_FILE` | `2097152` | Peer roster file size cap. |
+| `C2_MAX_LINE` | `512` | Longest accepted roster line. |
+| `C2_CMD_MAX_LEN` | `4096` | Maximum command length. |
+| `C2_BODY_MAX_BYTES` | `65536` | Maximum request body (413 above it). |
 | `C2_LOG_LEVEL` | `INFO` | Logging verbosity. |
 
-### CLI (`cli.py`)
+### CLI
 
-`C2_TOKEN` / `C2_TOKEN_FILE` (same token as the server), `C2_PORT` (default
-`8080`). Targets are saved in `c2_ips.json`, which is git-ignored on purpose.
+`C2_TOKEN` / `C2_TOKEN_FILE`, `C2_PORT` (8080), `C2_I2P_HTTP_PROXY`,
+`C2_CLI_TIMEOUT`, `--target`, `--json`, `--config`.
 
-### Agent (`examplebotforvictim.py`)
+### Agent
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `C2_URL` | *(required)* | Base URL of the control server. |
-| `C2_TOKEN` | unset | Shared secret; must match the server. |
-| `BOT_LISTEN_HOST` / `BOT_PORT` | `0.0.0.0` / `80` | Where the agent serves `/ping` and `/run`. |
-| `BOT_ALLOWED_C2` | unset | Comma-separated C2 addresses allowed to push commands. |
-| `BOT_POLL_INTERVAL` | `10` | Seconds between polls (exponential backoff on failure). |
-| `BOT_POLL_MAX_BACKOFF` | `120` | Backoff ceiling. |
-| `BOT_REDACT_OUTPUT` | off | Keep command output out of the agent's stdout. |
-| `BOT_LOG_LEVEL` | `INFO` | Logging verbosity. |
+| `C2_URL` | *(required)* | Base URL, clearnet or `.i2p` |
+| `C2_TOKEN` | unset | Shared secret; must match the server |
+| `C2_I2P_PROXY` | `http://127.0.0.1:4444` | Proxy for an `.i2p` C2 |
+| `BOT_LISTEN_HOST` / `BOT_PORT` | `0.0.0.0` / `80` | Where the agent serves `/ping`, `/run` |
+| `BOT_ALLOWED_C2` | unset | C2 addresses allowed to push |
+| `BOT_POLL_INTERVAL` | `10` | Seconds between polls |
+| `BOT_POLL_MAX_BACKOFF` | `120` | Backoff ceiling |
+| `BOT_MAX_CONCURRENT` | `4` | Cap on simultaneous commands |
+| `BOT_REDACT_OUTPUT` | off | Keep command output out of stdout |
+| `BOT_LOG_LEVEL` | `INFO` | Logging verbosity |
 
 ---
 
 ## Agent behaviour
 
-The reference agent (`examplebotforvictim.py`) runs on Windows. It:
+The reference agent runs on Windows and is a **reference implementation**, not
+production software. It:
 
-1. Registers itself with `POST /register` and reports `host:port` for pushes.
+1. Registers itself with `POST /register`, reporting `host:port` for pushes.
 2. Polls `GET /getcmd/<botid>` every `BOT_POLL_INTERVAL` seconds, with
-   exponential backoff (to `BOT_POLL_MAX_BACKOFF`) when the C2 is unreachable.
-3. Runs commands with `cmd.exe /C`, or with `powershell.exe -Command` when the
-   command starts with `ps:`. Output goes to the agent's stdout (unless redacted).
-4. Accepts immediate pushes on `POST /run`, authenticated and, when
-   `BOT_ALLOWED_C2` is set, restricted to the listed C2 addresses.
+   exponential backoff (capped at `BOT_POLL_MAX_BACKOFF`) when the C2 is down.
+3. Runs commands with `cmd.exe /C`, or `powershell.exe -Command` when the
+   command starts with `ps:`. Output goes to the agent's stdout, optional
+   redacted.
+4. Accepts immediate pushes on `POST /run`, authenticated, and restricted to the
+   listed C2 addresses when `BOT_ALLOWED_C2` is set.
 
-A command is executed once per change of its `id`, so an identical command
-queued twice runs twice, and a polled command never runs twice.
+Execution is claimed atomically: a poll and a push arriving together cannot run
+the same command twice, and repeated delivery of the same `id` runs once.
 
 ---
 
-## I2P roster sharing
+## I2P integration
 
-1. Put bot addresses in `shared_bots/local.txt`, one per line; `#` comments are
-   ignored.
-2. In `i2psnark`, create a torrent for the `shared_bots/` folder and copy the
-   magnet link.
-3. Distribute the magnet link to other operators, or add theirs to
-   `magnet_links.txt`.
-4. `pcnc.py` adds those magnets on start-up and merges everything under
-   `shared_bots/` into `bots.txt` every `C2_SYNC_INTERVAL` seconds.
+* **Roster sharing.** Put bot addresses in `shared_bots/local.txt`, create a
+  torrent for the folder in `i2psnark`, and distribute the magnet link, or add
+  peers' links to `magnet_links.txt`. The server adds magnets once per sync
+  pass and merges everything under `shared_bots/` into `bots.txt`.
+* **Magnet adds now actually work.** The console requires a CSRF `nonce` on
+  form POSTs and rejects unauthenticated ones, so the previous
+  `POST action=Add Torrent` was silently answered 403 and nothing was ever
+  added. `i2cncit.i2p` scrapes the nonce, forwards `Authorization` if you set
+  `C2_I2P_ROUTER_AUTH`, retries once on a stale nonce, and inspects the
+  response rather than trusting the status code.
+* **Readiness.** `/check` reports `i2p_ok` only when the console is up *and*
+  the network is no longer integrating; start-up waits up to
+  `C2_I2P_WAIT_READY` seconds.
+* **`.i2p` bots.** A roster entry ending in `.i2p` (or `.b32.i2p`) is dialled
+  through `C2_I2P_HTTP_PROXY` instead of being resolved locally. The old code
+  ran `getaddrinfo()` on those names, always refused, and so couldn't reach an
+  I2P host at all. They are matched by name in scope, since CIDR cannot apply.
 
-Merge rules and limits: files are skipped if hidden, partial (`.part`), larger
-than 2 MB, or containing lines longer than 512 bytes. Invalid lines are dropped
-and the merge is capped at `C2_MAX_BOTS` entries. `bots.txt` is rewritten only
-when the merged roster actually changes.
+Merge rules: peer files are skipped if hidden, partial (`.part`), larger than
+`C2_MAX_SHARED_FILE`, or containing lines longer than `C2_MAX_LINE`; rosters are
+capped at `C2_MAX_BOTS`. `bots.txt` is rewritten only when the merged roster
+changes, and reads are cached against the files' stat signatures, so a quiet
+60-second pass costs a few `stat()` calls instead of re-parsing every file.
 
-Note that the server dials bots over **plain HTTP**, so a shared roster can put
-loopback, RFC1918 or cloud-metadata addresses in it. That is exactly why
-`C2_ALLOW_PRIVATE_TARGETS` and `C2_ALLOWED_PORTS` exist — see
-[SECURITY.md](SECURITY.md).
+---
+
+## Performance notes
+
+Two hot paths got measurably cheaper, and neither changes who gets contacted:
+
+* **Command delivery.** The command store was re-read and re-parsed from disk on
+  every `/getcmd` poll and every sync pass. It is now a read-through cache keyed
+  on `(mtime_ns, size)`, so a steady-state poll costs one `stat()`.
+* **Bot scans.** Every heartbeat and broadcast built a fresh thread pool and
+  fresh connections, so 200 hosts meant 200 connection setups per call. There is
+  now one shared worker pool and one `requests.Session` per worker, so
+  connections to a bot are reused across polls and pushes, and one slow host
+  cannot stall the others.
 
 ---
 
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 36 tests, no sockets needed
+python3 -m unittest discover -s tests -v     # 119 tests, no sockets needed
+ruff check .                                 # lint
 ```
 
-The suite covers authentication (missing/wrong/valid token), input validation,
-the broadcast-vs-per-bot command model, legacy `commands.json` migration,
-roster merging and caps, address parsing and the outbound-target policy, rate
-limiter bounding, and bind-mode selection.
+The suite covers settings validation, identifier/command/address policy, the
+outbound-URL policy including `.i2p` routing, roster and command store caching,
+scope enforcement (fail-closed, malformed files, CIDR/IPv6, I2P names), the
+audit trail, auth on every endpoint, rate limiting, retry behaviour, and the
+bot client's policy gating.
 
 ---
 
 ## Legal / ethical use
 
 This software is provided for authorized security testing, research and
-education only. Using it against systems you do not own or lack explicit
+education only. Using it against systems you do not own or have explicit
 permission to operate on is illegal in most jurisdictions. You are solely
 responsible for how you use it.

@@ -1,0 +1,573 @@
+"""Flask application factory and start-up."""
+
+from __future__ import annotations
+
+import logging
+import os
+import ssl
+import threading
+import time
+from typing import Any
+
+from flask import Flask, jsonify, request
+from werkzeug.exceptions import HTTPException
+
+from . import auth as auth_mod
+from .audit import AuditLog
+from .botcomms import BotClient, close_pools
+from .config import Settings
+from .errors import ValidationError
+from .i2p import I2PRouter
+from .ratelimit import RateLimiter, rate_limited
+from .scope import EngagementScope, ScopeDecision
+from .storage import CommandStore, RosterStore, touch
+from .validation import (
+    normalize_command,
+    normalize_identifier,
+    split_host_port,
+    validate_addr,
+)
+
+LOG = logging.getLogger("i2cncit.pcnc")
+
+BROADCAST_KEY = "*"
+STORE_VERSION = 3
+
+
+class Services:
+    """Everything the routes need, built once and reused."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.roster = RosterStore(
+            settings.bot_file,
+            settings.shared_dir,
+            max_entries=settings.max_bot_entries,
+            max_shared_file=settings.max_shared_file,
+            max_line=settings.max_line,
+        )
+        self.commands = CommandStore(settings.command_file)
+        self.audit = AuditLog(
+            settings.audit_file,
+            operator=settings.operator,
+            fsync=settings.audit_fsync,
+        )
+        self.scope = EngagementScope(
+            settings.scope_file, required=settings.scope_required
+        )
+        self.bots = BotClient(settings, scope=self.scope, audit=self.audit)
+        self.i2p = I2PRouter(
+            settings.i2p_router,
+            http_proxy=settings.i2p_http_proxy,
+            auth=settings.i2p_router_auth,
+            timeout=settings.http_timeout,
+        )
+        self.command_limit = RateLimiter(settings.command_rate_limit, window=60.0)
+        self.poll_limit = RateLimiter(settings.poll_rate_limit, window=60.0)
+
+    def init_state(self) -> None:
+        """Create the working files and directories on first run."""
+        try:
+            self.settings.shared_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            LOG.error("Could not create %s: %s", self.settings.shared_dir.name, exc)
+        touch(self.settings.bot_file, "")
+        touch(
+            self.settings.command_file,
+            '{"version": 3, "commands": {}, "seq": {}}\n',
+        )
+        touch(
+            self.settings.magnet_file,
+            "# One magnet link per line. Shared .txt rosters land in shared_bots/.\n",
+        )
+
+    def close(self) -> None:
+        close_pools()
+
+
+def create_app(
+    settings: Settings | None = None, *, init_state: bool = True
+) -> tuple[Flask, Services]:
+    """Build the Flask app and its services."""
+    settings = settings or Settings.from_env()
+    auth_mod.set_token(settings.token)
+    services = Services(settings)
+    if init_state:
+        services.init_state()
+
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = settings.body_max_bytes
+    app.extensions["pcnc"] = services
+
+    # -- plumbing --------------------------------------------------------
+
+    @app.after_request
+    def _security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'")
+        return response
+
+    @app.errorhandler(HTTPException)
+    def _http_error(error: HTTPException):
+        return jsonify({"error": error.name or "error"}), error.code
+
+    @app.errorhandler(Exception)
+    def _unhandled(error: Exception):  # pragma: no cover - safety net
+        LOG.exception("Unhandled error: %s", error)
+        return jsonify({"error": "internal error"}), 500
+
+    def json_body() -> dict[str, Any]:
+        body = request.get_json(silent=True)
+        return body if isinstance(body, dict) else {}
+
+    def record(
+        action: str,
+        *,
+        target: str | None = None,
+        allowed: bool | None = None,
+        result: str | None = None,
+        detail: str | None = None,
+        **fields: Any,
+    ) -> None:
+        services.audit.record(
+            action,
+            actor=services.settings.operator,
+            target=target,
+            allowed=allowed,
+            result=result,
+            detail=detail,
+            **fields,
+        )
+
+    # -- routes ----------------------------------------------------------
+
+    @app.route("/")
+    def index():
+        return jsonify(
+            {
+                "service": "i2cncit-pcnc",
+                "auth_required": services.settings.auth_enabled,
+                "store_version": STORE_VERSION,
+                "scope_enforced": services.settings.scope_required,
+            }
+        )
+
+    @app.route("/check")
+    @auth_mod.require_auth
+    def check():
+        scope = services.scope.describe()
+        engagement = scope.get("engagement") or {}
+        return jsonify(
+            {
+                "i2p_ok": services.i2p.ready(),
+                "i2p_reachable": services.i2p.reachable(),
+                "magnet_file_found": services.settings.magnet_file.exists(),
+                "magnet_links": len(parse_magnets(services)),
+                "shared_bots_folder": services.settings.shared_dir.exists(),
+                "bots_total": services.roster.count(),
+                "auth_required": services.settings.auth_enabled,
+                "scope_loaded": scope["loaded"],
+                "scope_error": scope["error"],
+                "engagement": engagement.get("id"),
+                "engagement_expired": engagement.get("expired"),
+            }
+        )
+
+    @app.route("/bots")
+    @auth_mod.require_auth
+    def bots():
+        return jsonify(services.roster.merged())
+
+    @app.route("/scope")
+    @auth_mod.require_auth
+    def scope_route():
+        return jsonify(services.scope.describe())
+
+    @app.route("/audit")
+    @auth_mod.require_auth
+    def audit_route():
+        try:
+            limit = int(request.args.get("limit", "20"))
+        except ValueError:
+            limit = 20
+        return jsonify({"records": services.audit.tail(max(1, min(limit, 500)))})
+
+    @app.route("/heartbeat")
+    @auth_mod.require_auth
+    @rate_limited(services.poll_limit, "heartbeat")
+    def heartbeat_route():
+        allowed, denied = services.scope.classify(services.roster.merged())
+        alive = services.bots.scan_alive(allowed)
+        record(
+            "heartbeat",
+            target="roster",
+            result=f"{len(alive)} alive",
+            out_of_scope=len(denied),
+        )
+        return jsonify({"alive": alive, "count": len(alive), "out_of_scope": denied})
+
+    @app.route("/getcmd/<botid>")
+    @auth_mod.require_auth
+    @rate_limited(services.poll_limit, "getcmd")
+    def get_cmd(botid: str):
+        try:
+            bot_id = normalize_identifier(botid, "botid")
+        except ValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        cmd, owner, seq = services.commands.lookup(bot_id, BROADCAST_KEY)
+        return jsonify(
+            {"botid": bot_id, "cmd": cmd, "owner": owner, "id": f"{owner}:{seq}"}
+        )
+
+    @app.route("/register", methods=["POST"])
+    @auth_mod.require_auth
+    @rate_limited(services.poll_limit, "register")
+    def register_route():
+        body = json_body()
+        try:
+            bot_id = normalize_identifier(body.get("botid"), "botid")
+        except ValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        addr = registration_address(body, services)
+        if addr is not None:
+            decision = services.scope.decide(addr)
+            if decision.denied:
+                # Refuse a bot reporting it is outside the engagement. This is
+                # what keeps an unauthorised host off the roster.
+                record(
+                    "register_denied",
+                    target=addr,
+                    allowed=False,
+                    result="out of scope",
+                    detail=decision.reason,
+                    botid=bot_id,
+                )
+                return (
+                    jsonify(
+                        {
+                            "error": "target out of engagement scope",
+                            "reason": decision.reason,
+                        }
+                    ),
+                    403,
+                )
+
+        services.roster.register(bot_id, addr)
+        record(
+            "register",
+            target=addr or bot_id,
+            allowed=True,
+            result="registered",
+            botid=bot_id,
+        )
+        return jsonify({"status": "registered", "botid": bot_id, "addr": addr})
+
+    def bot_target_decision(services: Services, bot_id: str):
+        """Is this bot a legitimate command target?
+
+        Scope is enforced where a host enters the system: at registration and
+        again at dial time. A bot that reached the roster that way may be
+        commanded by its identifier, which is a hostname rather than an
+        address and therefore not CIDR-checkable. Anything else falls back to
+        the scope decision, so an invented bot id still cannot be commanded.
+        """
+        if bot_id in services.roster.merged():
+            return ScopeDecision(True, "registered bot")
+        return services.scope.decide(bot_id)
+
+    @app.route("/sendcmd", methods=["POST"])
+    @auth_mod.require_auth
+    @rate_limited(services.command_limit, "sendcmd")
+    def send_cmd():
+        body = json_body()
+        try:
+            bot_id = normalize_identifier(body.get("botid"), "botid")
+            cmd = normalize_command(body.get("cmd"), services.settings.cmd_max_len)
+        except ValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        decision = bot_target_decision(services, bot_id)
+        if decision.denied:
+            record(
+                "sendcmd_denied",
+                target=bot_id,
+                allowed=False,
+                result="out of scope",
+                detail=decision.reason,
+            )
+            return (
+                jsonify(
+                    {"error": "bot out of engagement scope", "reason": decision.reason}
+                ),
+                403,
+            )
+
+        services.commands.set(bot_id, cmd)
+        record(
+            "sendcmd",
+            target=bot_id,
+            allowed=True,
+            result="queued",
+            detail=f"{len(cmd)} bytes",
+        )
+        return jsonify({"status": "Command set.", "botid": bot_id})
+
+    @app.route("/runall", methods=["POST"])
+    @auth_mod.require_auth
+    @rate_limited(services.command_limit, "runall")
+    def runall():
+        try:
+            cmd = normalize_command(
+                json_body().get("cmd"), services.settings.cmd_max_len
+            )
+        except ValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        services.commands.set(BROADCAST_KEY, cmd)
+        record(
+            "runall",
+            target="*",
+            allowed=True,
+            result="broadcast queued",
+            detail=f"{len(cmd)} bytes",
+        )
+        return jsonify(
+            {"status": "Broadcast command queued.", "broadcast": BROADCAST_KEY}
+        )
+
+    @app.route("/broadcast", methods=["POST"])
+    @auth_mod.require_auth
+    @rate_limited(services.command_limit, "broadcast")
+    def broadcast_cmd():
+        try:
+            cmd = normalize_command(
+                json_body().get("cmd"), services.settings.cmd_max_len
+            )
+        except ValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        allowed, denied = services.scope.classify(services.roster.merged())
+        sent, failures = services.bots.broadcast(allowed, cmd)
+        record(
+            "broadcast",
+            target="roster",
+            allowed=True,
+            result=f"{sent}/{len(allowed)} sent",
+            out_of_scope=len(denied),
+        )
+        return jsonify(
+            {
+                "sent": sent,
+                "total": len(allowed),
+                "failed": failures,
+                "out_of_scope": denied,
+            }
+        )
+
+    @app.route("/clearcmd", methods=["POST"])
+    @auth_mod.require_auth
+    @rate_limited(services.command_limit, "clearcmd")
+    def clear_cmd():
+        body = json_body()
+        target = body.get("botid") or BROADCAST_KEY
+        if target != BROADCAST_KEY:
+            try:
+                target = normalize_identifier(target, "botid")
+            except ValidationError as exc:
+                return jsonify({"error": str(exc)}), 400
+        cleared = services.commands.clear(target)
+        record(
+            "clearcmd",
+            target=target,
+            allowed=True,
+            result="cleared" if cleared else "nothing queued",
+        )
+        return jsonify({"cleared": cleared, "target": target})
+
+    @app.route("/queue")
+    @auth_mod.require_auth
+    def queue():
+        return jsonify(services.commands.queued(BROADCAST_KEY))
+
+    return app, services
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+
+def registration_address(body: dict[str, Any], services: Services) -> str | None:
+    """Best address for a self-registered bot.
+
+    The socket peer is the host because that is what this C2 can actually
+    reach; the port comes from the agent's report of where it listens.
+    Operators behind a reverse proxy set ``C2_REGISTER_REMOTE_ADDR=0`` and
+    pass an explicit ``addr``.
+    """
+    settings = services.settings
+    if not settings.auto_register_remote_addr:
+        return validate_addr(body.get("addr"), settings.allowed_ports)
+
+    host = (request.remote_addr or "").strip()
+    if not host:
+        return None
+
+    port = 80
+    reported = body.get("addr")
+    if isinstance(reported, str) and ":" in reported:
+        try:
+            reported_clean = normalize_identifier(reported, "addr")
+        except ValidationError:
+            reported_clean = None
+        if reported_clean:
+            _host, parsed = split_host_port(reported_clean)
+            if parsed in settings.allowed_ports:
+                port = parsed
+    if ":" in host and not host.startswith("["):  # bare IPv6 literal
+        host = f"[{host}]"
+    return host if port == 80 else f"{host}:{port}"
+
+
+def parse_magnets(services: Services) -> list[str]:
+    """Magnet links from the configured file, de-duplicated, capped in length."""
+    path = services.settings.magnet_file
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    magnets: list[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or len(line) > 2048:
+            continue
+        if line.lower().startswith("magnet:") and line not in magnets:
+            magnets.append(line)
+    return magnets
+
+
+# --------------------------------------------------------------------------
+# start-up
+# --------------------------------------------------------------------------
+
+
+def configure_logging(level: str = "INFO") -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+    )
+
+
+def resolve_bind_address(host: str, token: str, allow_insecure: bool = False) -> str:
+    """Never expose control endpoints publicly without a configured token."""
+    if host in {"", "0.0.0.0", "::"} and not token and not allow_insecure:
+        LOG.warning(
+            "No C2_TOKEN configured: refusing to bind to %s. Use C2_HOST=127.0.0.1 "
+            "for local-only use, set C2_TOKEN, or set C2_ALLOW_INSECURE=1 to override.",
+            host,
+        )
+        return "127.0.0.1"
+    return host
+
+
+def allow_insecure_override() -> bool:
+    value = os.environ.get("C2_ALLOW_INSECURE", "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
+def tls_context(settings: Settings) -> ssl.SSLContext | None:
+    if not settings.tls_enabled:
+        return None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(certfile=settings.tls_cert, keyfile=settings.tls_key)
+    return context
+
+
+def sync_loop(services: Services) -> None:
+    """Background pass: refresh the roster, I2P torrents and the audit trail."""
+    settings = services.settings
+    while True:
+        try:
+            services.scope.reload()
+            services.roster.reload()
+            if services.roster.persist(services.roster.merged()):
+                LOG.info("Roster updated: %d bots", services.roster.count())
+            for magnet in parse_magnets(services):
+                if magnet in services.i2p.added():
+                    continue
+                result = services.i2p.add_magnet(magnet)
+                if result.ok:
+                    LOG.info("Added torrent: %s", magnet)
+                else:
+                    LOG.warning("Could not add magnet (%s): %s", result.detail, magnet)
+            services.audit.rotate()
+        except Exception:  # the sync loop must never die
+            LOG.exception("Roster sync failed")
+        time.sleep(settings.i2p_sync_interval)
+
+
+def log_startup(services: Services) -> None:
+    settings = services.settings
+    LOG.info("Operator: %s", settings.operator)
+    if services.settings.auth_enabled:
+        LOG.info("C2_TOKEN configured: control endpoints require authentication.")
+    else:
+        LOG.warning("C2_TOKEN is not set: control endpoints are unauthenticated.")
+    if not services.scope.loaded():
+        LOG.warning("Engagement scope not loaded: %s", services.scope.error)
+        if services.settings.scope_required:
+            LOG.warning(
+                "Scope enforcement is ON: outbound calls will be refused until a "
+                "valid scope file exists at %s",
+                services.settings.scope_file,
+            )
+    else:
+        engagement = services.scope.engagement()
+        if engagement is not None:
+            LOG.info(
+                "Engagement %s for %s (authorized by %s)",
+                engagement.id,
+                engagement.client,
+                engagement.authorized_by,
+            )
+    if not services.settings.tls_enabled:
+        LOG.warning("Plain HTTP: set C2_TLS_CERT/C2_TLS_KEY or front the C2 with TLS.")
+
+
+def run(settings: Settings | None = None) -> None:
+    """Start the server (blocking)."""
+    settings = settings or Settings.from_env()
+    configure_logging(settings.log_level)
+    app, services = create_app(settings)
+    log_startup(services)
+
+    if not services.i2p.reachable():
+        LOG.warning(
+            "I2P router unreachable at %s; roster sharing is inactive.",
+            settings.i2p_router,
+        )
+    elif not services.i2p.wait_ready(settings.i2p_wait_ready):
+        LOG.warning(
+            "I2P router is up but not ready after %.0fs; roster sharing will start "
+            "on the next sync pass.",
+            settings.i2p_wait_ready,
+        )
+
+    threading.Thread(target=sync_loop, args=(services,), daemon=True).start()
+
+    scheme = "https" if settings.tls_enabled else "http"
+    bind = resolve_bind_address(
+        services.settings.host, services.settings.token, allow_insecure_override()
+    )
+    LOG.info("C2 running on %s://%s:%s", scheme, bind, services.settings.port)
+    app.run(
+        host=bind,
+        port=services.settings.port,
+        ssl_context=tls_context(settings) if scheme == "https" else None,
+    )
+
+
+__all__ = ["Services", "create_app", "run"]
