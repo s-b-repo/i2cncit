@@ -177,7 +177,9 @@ class ApiClient:
                 "started with."
             )
         if response.status_code == 403:
-            raise ApiError(f"403 forbidden: {self._detail(response) or 'refused by the server'}")
+            raise ApiError(
+                f"403 forbidden: {self._detail(response) or 'refused by the server'}"
+            )
         if response.status_code == 429:
             retry = response.headers.get("Retry-After", "a while")
             raise ApiError(f"429 rate limited by the server; retry in {retry}s.")
@@ -191,7 +193,9 @@ class ApiClient:
         try:
             return response.json()
         except ValueError as exc:
-            raise ApiError(f"Server returned non-JSON on {path}: {response.text[:200]}") from exc
+            raise ApiError(
+                f"Server returned non-JSON on {path}: {response.text[:200]}"
+            ) from exc
 
     @staticmethod
     def _detail(response: requests.Response) -> str | None:

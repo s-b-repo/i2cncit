@@ -18,6 +18,13 @@ scope.json
 # The audit trail records what was run against which host.
 audit.log
 
+# The operator database: tokens, sessions, 2FA secrets, forum posts. Created in
+# the working directory when the server runs without the volume layout.
+i2cncit.db
+i2cncit.db-wal
+i2cncit.db-shm
+backup.db
+
 # Peer rosters downloaded from torrents, and any local overrides.
 shared_bots/*.part
 magnet_links.txt

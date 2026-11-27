@@ -1,24 +1,24 @@
 """Authentication for the HTTP API and the browser dashboard.
 
 ``require_auth`` guards every control endpoint. There is deliberately no
-"local requests are trusted" bypass: with a token configured, the loopback
-client must present it too, otherwise a local exploit of any other service on
-the box becomes full C2 access.
+"local requests are trusted" bypass: with any credential configured, the
+loopback client must present it too, otherwise a local exploit of any other
+service on the box becomes full C2 access.
 
-Two ways in, both ending in the same check:
+Three ways in, all ending in one check and all attributed in the audit trail:
 
-* **Bearer token** (``Authorization: Bearer ...`` or ``X-Auth-Token``) — what
-  the CLI, the GUI and the agents use.
-* **Signed session cookie** — what the browser dashboard uses, because a browser
-  cannot set request headers on its own. The session holds a *digest* of the
-  token, never the token itself: Flask signs cookies but does not encrypt them,
-  so storing the raw value would hand it to anything that can read the cookie.
+* **Shared token** — ``C2_TOKEN``, the historical credential. Unchanged, and
+  still the only thing the agents and the CLI/GUI need if you run it that way.
+* **Per-operator API token** — issued through :mod:`i2cncit.operators`, stored
+  as an argon2id digest, individually revocable and expirable. Used exactly like
+  the shared token by any bearer-token client.
+* **Browser session** — an opaque random id in a cookie and a row in the
+  database, so it can be revoked. Cookies the browser sends automatically, so
+  state-changing calls from a session must also carry that session's CSRF
+  token; bearer tokens are exempt, as a cross-site form cannot set a header.
 
-State-changing requests authenticated *by session* also need a per-session CSRF
-token, since a cookie is sent automatically by the browser.
-
-The comparison is constant-time over SHA-256 digests, so a token cannot be
-recovered one character at a time from response timing.
+The shared token is a single root credential, so it is given the ``admin`` role.
+Revoking it is a matter of unsetting the environment variable and restarting.
 """
 
 from __future__ import annotations
@@ -26,12 +26,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
-import secrets
-import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import wraps
 
-from flask import jsonify, request, session
+from flask import g, jsonify, request
 
 LOG = logging.getLogger("i2cncit.auth")
 
@@ -39,15 +38,21 @@ TOKEN_HEADER = "Authorization"
 ALT_TOKEN_HEADER = "X-Auth-Token"
 CSRF_HEADER = "X-CSRF-Token"
 
-SESSION_TOKEN_KEY = "key"       # digest of the token, never the token
-SESSION_CSRF_KEY = "csrf"       # random, per session
-SESSION_ISSUED_KEY = "iat"     # epoch seconds, for idle expiry
-SESSION_METHOD_KEY = "method"   # how this session was established
+# The cookie holds only this opaque session id; everything else is a row in the
+# database. A signed cookie holding a digest would still be valid until it
+# expired no matter what the operator did.
+SESSION_COOKIE_NAME = "i2cncit_ui"
+
+# Roles, least privilege first. A token or an operator may be either.
+ROLES = {"operator", "admin"}
 
 STATE_CHANGING = {"POST", "PUT", "PATCH", "DELETE"}
 
-# Default idle timeout for a browser session, in seconds.
-SESSION_IDLE_TTL = 3600
+# Default session lifetime, in minutes.
+SESSION_TTL_MINUTES = 60
+
+# Methods that bypass CSRF, because they cannot be forged cross-site.
+BROWSER_METHODS = {"session"}
 
 
 def _digest(value: str) -> str:
@@ -63,7 +68,11 @@ def supplied_token() -> str:
 
 
 def matches(token: str, presented: str) -> bool:
-    """Constant-time comparison of a presented value against ``token``."""
+    """Constant-time comparison of a presented value against ``token``.
+
+    With no token configured, auth is off and anything passes — documented, and
+    warned about on start-up.
+    """
     if not token:
         return True
     if not presented:
@@ -72,111 +81,83 @@ def matches(token: str, presented: str) -> bool:
 
 
 def check_token(token: str) -> bool:
-    """True when this request carries a valid bearer token (or auth is off)."""
+    """True when this request carries the configured shared token (or auth off)."""
     return matches(token, supplied_token())
 
 
 def operator_from_token(token: str) -> str:
-    """Stable, non-reversible handle for the token in audit records."""
+    """Stable, non-reversible handle for a token in audit records."""
     if not token:
         return "anonymous"
     return f"key:{_digest(token)[:12]}"
 
 
 # --------------------------------------------------------------------------
-# browser sessions
+# what a request proved
 # --------------------------------------------------------------------------
 
 
-def session_valid(token: str, now: float | None = None) -> bool:
-    """True when this request carries a valid, unexpired dashboard session."""
-    if not token:
-        return False
-    stored = session.get(SESSION_TOKEN_KEY, "")
-    if not stored or not hmac.compare_digest(_digest(stored), _digest(_digest(token))):
-        return False
-    issued = session.get(SESSION_ISSUED_KEY)
-    if not isinstance(issued, (int, float)):
-        return False
-    now = now if now is not None else time.time()
-    return (now - issued) < SESSION_IDLE_TTL
+@dataclass(frozen=True)
+class AuthContext:
+    """How this request authenticated, and who it is as a result.
 
-
-def establish_session(token: str, method: str = "login") -> dict[str, str]:
-    """Bind a valid token to a new session and return its CSRF token."""
-    session.clear()
-    session[SESSION_TOKEN_KEY] = _digest(token)
-    session[SESSION_CSRF_KEY] = secrets.token_urlsafe(24)
-    session[SESSION_ISSUED_KEY] = int(time.time())
-    session[SESSION_METHOD_KEY] = method
-    return {"csrf": session[SESSION_CSRF_KEY]}
-
-
-def clear_session() -> None:
-    session.clear()
-
-
-def csrf_token() -> str:
-    """The CSRF token for this browser session, if one exists."""
-    return session.get(SESSION_CSRF_KEY, "")
-
-
-def csrf_ok() -> bool:
-    """True when this request carries this session's CSRF token.
-
-    Only checked for requests authenticated by session: a bearer token cannot
-    be attached by a cross-site form, so those need no extra protection.
+    ``role`` drives authorisation on the endpoints that need it; ``label`` is
+    the safe name written to the audit trail.
     """
-    presented = request.headers.get(CSRF_HEADER, "")
-    expected = csrf_token()
-    if not presented or not expected:
-        return False
-    return hmac.compare_digest(presented, expected)
+
+    method: str  # none | shared_token | api_token | session
+    role: str  # operator | admin
+    operator_id: int | None = None
+    operator_username: str | None = None
+    session_id: str | None = None
+    token_id: int | None = None
+    pending_totp: bool = False
+
+    @property
+    def authenticated(self) -> bool:
+        return self.method not in ("", "none")
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
+    @property
+    def label(self) -> str:
+        if self.operator_username:
+            return self.operator_username
+        if self.method == "shared_token":
+            return "shared-token"
+        if self.method == "api_token":
+            return f"token:{self.token_id}"
+        return "anonymous"
+
+    @property
+    def needs_totp(self) -> bool:
+        """A session that has passed the password step but not the second factor."""
+        return self.method == "session" and self.pending_totp
 
 
-def authed(token: str) -> bool:
-    """True when the request is allowed through, by token or by session."""
-    if check_token(token):
-        return True
-    if not session_valid(token):
-        return False
-    # A session is proven by a cookie the browser attaches automatically, so a
-    # state-changing call must also carry this session's CSRF token.
-    return not (request.method.upper() in STATE_CHANGING and not csrf_ok())
+ANONYMOUS = AuthContext(method="none", role="operator")
 
 
-def auth_method(token: str) -> str:
-    """How this request proved itself, for logs and audit records."""
-    if check_token(token):
-        return "token"
-    if session_valid(token):
-        return "session"
-    return "none"
+# --------------------------------------------------------------------------
+# wiring
+# --------------------------------------------------------------------------
 
-
-def require_auth(view: Callable) -> Callable:
-    """Reject a request without a valid token or session with a JSON 401."""
-
-    @wraps(view)
-    def wrapper(*args, **kwargs):
-        if not authed(_auth_token()):
-            LOG.warning(
-                "Rejected unauthenticated %s %s", request.method, request.path
-            )
-            return jsonify({"error": "unauthorized"}), 401
-        return view(*args, **kwargs)
-
-    return wrapper
-
-
-# The token is injected by the application factory rather than read from the
-# environment here, so tests can run with a token without touching os.environ.
 _AUTH_TOKEN = ""
+_OPERATOR_STORE = None  # OperatorStore | None
+
+
+def configure(token: str = "", operator_store=None) -> None:
+    """Inject the configured token and (optionally) the operator store."""
+    global _AUTH_TOKEN, _OPERATOR_STORE
+    _AUTH_TOKEN = token
+    _OPERATOR_STORE = operator_store
 
 
 def set_token(token: str) -> None:
-    global _AUTH_TOKEN
-    _AUTH_TOKEN = token
+    """Backwards-compatible alias for :func:`configure`."""
+    configure(token=token, operator_store=_OPERATOR_STORE)
 
 
 def _auth_token() -> str:
@@ -184,7 +165,7 @@ def _auth_token() -> str:
 
 
 def configured_token() -> str:
-    """The token the server was started with (never logged or rendered)."""
+    """The shared token the server was started with (never logged/rendered)."""
     return _AUTH_TOKEN
 
 
@@ -193,24 +174,195 @@ def auth_headers(token: str) -> dict[str, str]:
     return {ALT_TOKEN_HEADER: token} if token else {}
 
 
+def has_operator_store() -> bool:
+    return _OPERATOR_STORE is not None
+
+
+# --------------------------------------------------------------------------
+# resolution
+# --------------------------------------------------------------------------
+
+
+def session_id_from_cookie() -> str:
+    return request.cookies.get(SESSION_COOKIE_NAME, "")
+
+
+def resolve() -> AuthContext:
+    """Resolve this request to exactly one auth context.
+
+    Order matters: the shared token wins, then a per-operator API token, then a
+    browser session. The shared token is root, so it must not be shadowed by an
+    expired session cookie left in a browser on the same box.
+    """
+    token = _AUTH_TOKEN
+
+    # 1. The configured shared token.
+    if check_token(token):
+        return AuthContext(method="shared_token", role="admin")
+
+    # 2. A per-operator API token.
+    presented = supplied_token()
+    if presented and _OPERATOR_STORE is not None:
+        resolved = _OPERATOR_STORE.resolve_token(presented)
+        if resolved is not None:
+            api_token, operator = resolved
+            _OPERATOR_STORE.touch_token(api_token.id)
+            return AuthContext(
+                method="api_token",
+                role=api_token.role,
+                operator_id=operator.id,
+                operator_username=operator.username,
+                token_id=api_token.id,
+            )
+
+    # 3. A browser session.
+    if _OPERATOR_STORE is not None:
+        session_id = session_id_from_cookie()
+        if session_id:
+            db_session = _OPERATOR_STORE.live_session(session_id)
+            if db_session is not None:
+                _OPERATOR_STORE.touch_session(session_id)
+                # A *pending* session is password-accepted-but-unproven, and
+                # may look at nothing until the second factor completes. A
+                # session with no operator is not pending: it is a shared-token
+                # session, which is fully active and root.
+                if db_session.pending_totp:
+                    return AuthContext(
+                        method="session",
+                        role="operator",
+                        operator_id=db_session.operator_id,
+                        session_id=session_id,
+                        pending_totp=True,
+                    )
+                operator = (
+                    _OPERATOR_STORE.get_operator_by_id(db_session.operator_id)
+                    if db_session.operator_id
+                    else None
+                )
+                if operator is not None and operator.disabled:
+                    return ANONYMOUS
+                return AuthContext(
+                    method="session",
+                    role=operator.role if operator else "admin",
+                    operator_id=operator.id if operator else None,
+                    operator_username=operator.username if operator else "shared-token",
+                    session_id=session_id,
+                )
+
+    return ANONYMOUS
+
+
+def csrf_ok(context: AuthContext | None = None) -> bool:
+    """True when a session-authenticated write carries its CSRF token.
+
+    Only checked for requests authenticated by session: a bearer token cannot
+    be attached by a cross-site form, so those need no extra protection.
+    """
+    context = context or resolve()
+    if context.method not in BROWSER_METHODS or not context.session_id:
+        return True
+    if request.method.upper() not in STATE_CHANGING:
+        return True
+    presented = request.headers.get(CSRF_HEADER, "")
+    expected = _csrf_for_session(context.session_id)
+    if not presented or not expected:
+        return False
+    return hmac.compare_digest(presented, expected)
+
+
+def _csrf_for_session(session_id: str) -> str:
+    if _OPERATOR_STORE is None:
+        return ""
+    session = _OPERATOR_STORE.get_session(session_id)
+    return session.csrf_token if session else ""
+
+
+def csrf_token() -> str:
+    """The CSRF token for this browser session, if one exists."""
+    context = resolve()
+    if context.method != "session" or not context.session_id:
+        return ""
+    return _csrf_for_session(context.session_id)
+
+
+def authed() -> bool:
+    """True when this request is allowed through."""
+    context = resolve()
+    if not context.authenticated:
+        return False
+    if context.needs_totp:
+        return False
+    return csrf_ok(context)
+
+
+def auth_method() -> str:
+    """How this request proved itself, for logs and audit records."""
+    return resolve().method
+
+
+def require_auth(view: Callable) -> Callable:
+    """Reject a request without a valid credential with a JSON 401."""
+
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        context = resolve()
+        if not context.authenticated or context.needs_totp:
+            LOG.warning("Rejected unauthenticated %s %s", request.method, request.path)
+            return jsonify({"error": "unauthorized"}), 401
+        if not csrf_ok(context):
+            LOG.warning(
+                "Rejected %s %s: missing or wrong CSRF token",
+                request.method,
+                request.path,
+            )
+            return jsonify({"error": "csrf"}), 403
+        # Attached so the audit trail can name the operator per action.
+        g.auth = context
+        return view(*args, **kwargs)
+
+    return wrapper
+
+
+def current_context() -> AuthContext:
+    """The context resolved by ``require_auth``, or a fresh resolution."""
+    return getattr(g, "auth", None) or resolve()
+
+
+def audit_label() -> str:
+    """Who to attribute this action to in the audit trail."""
+    return current_context().label
+
+
+# --------------------------------------------------------------------------
+# compatibility helpers
+# --------------------------------------------------------------------------
+
+SESSION_IDLE_TTL = SESSION_TTL_MINUTES * 60
+
+
 __all__ = [
     "ALT_TOKEN_HEADER",
+    "ANONYMOUS",
+    "AuthContext",
     "CSRF_HEADER",
+    "ROLES",
+    "SESSION_COOKIE_NAME",
     "SESSION_IDLE_TTL",
-    "SESSION_ISSUED_KEY",
+    "SESSION_TTL_MINUTES",
+    "audit_label",
     "auth_headers",
-    "configured_token",
     "auth_method",
     "authed",
-    "check_token",
-    "clear_session",
+    "configure",
+    "configured_token",
     "csrf_ok",
     "csrf_token",
-    "establish_session",
+    "current_context",
     "matches",
     "operator_from_token",
     "require_auth",
-    "session_valid",
+    "resolve",
+    "session_id_from_cookie",
     "set_token",
     "supplied_token",
 ]

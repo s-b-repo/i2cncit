@@ -149,12 +149,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--target", "-t", help="C2 host[:port] (default: first in c2_ips.json)"
     )
     parser.add_argument(
-        "--port", "-p",
+        "--port",
+        "-p",
         type=int,
         default=int(os.environ.get("C2_PORT", DEFAULT_PORT)),
         help=f"C2 port (default {DEFAULT_PORT})",
     )
-    parser.add_argument("--token", help="bearer token (default: $C2_TOKEN / $C2_TOKEN_FILE)")
+    parser.add_argument(
+        "--token", help="bearer token (default: $C2_TOKEN / $C2_TOKEN_FILE)"
+    )
     parser.add_argument(
         "--i2p-proxy",
         default=os.environ.get("C2_I2P_HTTP_PROXY", "http://127.0.0.1:4444"),
@@ -255,7 +258,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         elif args.command == "send":
             emit(
                 client.post("/sendcmd", {"botid": args.botid, "cmd": args.cmd}),
-                as_json, render_simple,
+                as_json,
+                render_simple,
             )
         elif args.command == "runall":
             emit(client.post("/runall", {"cmd": args.cmd}), as_json, render_simple)

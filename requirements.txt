@@ -1,0 +1,5 @@
+flask>=3.0
+requests>=2.31
+argon2-cffi>=23.1
+cryptography>=42.0
+pyotp>=2.9

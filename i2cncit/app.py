@@ -17,8 +17,14 @@ from . import auth as auth_mod
 from .audit import AuditLog
 from .botcomms import BotClient, close_pools
 from .config import Settings
+from .crypto import CryptoError, KeyManager
+from .db import Database, DatabaseError
 from .errors import ValidationError
+from .forum import ForumError, validate_board
+from .forum_federation import FederationError, sync_peer
+from .forum_store import ForumStore
 from .i2p import I2PRouter
+from .operators import OperatorStore
 from .ratelimit import RateLimiter, rate_limited
 from .scope import EngagementScope, ScopeDecision
 from .storage import CommandStore, RosterStore, touch
@@ -67,6 +73,46 @@ class Services:
         self.command_limit = RateLimiter(settings.command_rate_limit, window=60.0)
         self.poll_limit = RateLimiter(settings.poll_rate_limit, window=60.0)
 
+        # Operator identities, API tokens and sessions. Optional: with the
+        # database disabled the shared C2_TOKEN keeps working exactly as before
+        # and there is no operator login to offer.
+        self.store: OperatorStore | None = None
+        self.database: Database | None = None
+        self.key_manager: KeyManager | None = None
+        # The findings board needs the key manager for sealed identity secrets,
+        # so it is created alongside the store.
+        self.forum = None
+        if settings.db_enabled:
+            try:
+                self._open_database()
+            except (DatabaseError, CryptoError) as exc:
+                if settings.db_required:
+                    raise
+                LOG.error(
+                    "Operator database unavailable (%s); continuing with the "
+                    "shared token only. Run 'cli.py db init' to create it.",
+                    exc,
+                )
+                self._close_database()
+
+    def _open_database(self) -> None:
+        self.database = Database(self.settings.db_file)
+        self.database.migrate()
+        self.key_manager = self.database.key_manager()
+        self.store = OperatorStore(self.database, self.key_manager)
+        self.forum = ForumStore(self.database, self.key_manager)
+
+    def _close_database(self) -> None:
+        if self.database is not None:
+            self.database.close()
+        self.database = None
+        self.key_manager = None
+        self.store = None
+
+    @property
+    def operators_ready(self) -> bool:
+        return self.store is not None
+
     def init_state(self) -> None:
         """Create the working files and directories on first run."""
         try:
@@ -92,8 +138,11 @@ def create_app(
 ) -> tuple[Flask, Services]:
     """Build the Flask app and its services."""
     settings = settings or Settings.from_env()
-    auth_mod.set_token(settings.token)
     services = Services(settings)
+    auth_mod.configure(
+        token=settings.token,
+        operator_store=services.store,
+    )
     if init_state:
         services.init_state()
 
@@ -120,9 +169,7 @@ def create_app(
                 "frame-ancestors 'none'"
             )
         else:
-            response.headers.setdefault(
-                "Content-Security-Policy", "default-src 'none'"
-            )
+            response.headers.setdefault("Content-Security-Policy", "default-src 'none'")
         return response
 
     @app.errorhandler(HTTPException)
@@ -406,6 +453,60 @@ def create_app(
     def queue():
         return jsonify(services.commands.queued(BROADCAST_KEY))
 
+    # -- federated findings board ---------------------------------------
+
+    @app.route("/forum/boards")
+    @auth_mod.require_auth
+    def forum_boards():
+        """Boards this node hosts. What a peer pulls first."""
+        if services.forum is None:
+            return jsonify({"error": "forum unavailable"}), 503
+        return jsonify({"boards": services.forum.boards()})
+
+    @app.route("/forum/boards/<board>")
+    @auth_mod.require_auth
+    def forum_board(board: str):
+        """Posts on one board, oldest first, skipping ones a caller has."""
+        if services.forum is None:
+            return jsonify({"error": "forum unavailable"}), 503
+        try:
+            name = validate_board(board)
+        except ForumError as exc:
+            return jsonify({"error": str(exc)}), 400
+        since = request.args.get("since", "")
+        posts = services.forum.board_posts(name, since_hash=since)
+        return jsonify({"board": name, "posts": posts})
+
+    @app.route("/forum/peers")
+    @auth_mod.require_auth
+    def forum_peers():
+        if services.forum is None:
+            return jsonify({"error": "forum unavailable"}), 503
+        return jsonify({"peers": services.forum.peers()})
+
+    @app.route("/forum/follows")
+    @auth_mod.require_auth
+    def forum_follows():
+        if services.forum is None:
+            return jsonify({"error": "forum unavailable"}), 503
+        return jsonify({"follows": services.forum.follows()})
+
+    @app.route("/forum/sync", methods=["POST"])
+    @auth_mod.require_auth
+    @rate_limited(services.command_limit, "forum-sync")
+    def forum_sync():
+        """Pull from every configured peer now, instead of waiting for the loop."""
+        if services.forum is None:
+            return jsonify({"error": "forum unavailable"}), 503
+        summary = sync_forum(services)
+        record(
+            "forum_sync",
+            target="peers",
+            allowed=True,
+            result=f"{summary['accepted']} accepted",
+        )
+        return jsonify(summary)
+
     app.register_blueprint(webui_bp)
 
     return app, services
@@ -540,8 +641,43 @@ def tls_context(settings: Settings) -> ssl.SSLContext | None:
     return context
 
 
+def sync_forum(services: Services) -> dict[str, Any]:
+    """Pull posts from every configured peer.
+
+    Each peer is dialled only if it was added by hand, and only the boards it
+    was added for are fetched, which is what keeps federation explicit. Errors
+    are collected rather than aborting the pass, so one dead peer does not stop
+    the others.
+    """
+    summary = {"peers": 0, "accepted": 0, "refused": 0, "errors": []}
+    if services.forum is None:
+        return summary
+    difficulty = services.settings.forum_difficulty
+    for peer in services.forum.peers():
+        if not peer.get("auto_sync"):
+            continue
+        summary["peers"] += 1
+        try:
+            result = sync_peer(
+                services.forum,
+                peer,
+                difficulty=difficulty,
+                i2p_proxy=services.settings.i2p_http_proxy,
+                token=services.settings.token,
+            )
+        except FederationError as exc:
+            summary["errors"].append(f"{peer['address']}: {exc}")
+            services.forum.record_sync(peer["address"], str(exc))
+            continue
+        summary["accepted"] += result["accepted"]
+        summary["refused"] += result["refused"]
+        summary["errors"].extend(result.get("errors", []))
+        services.forum.record_sync(peer["address"])
+    return summary
+
+
 def sync_loop(services: Services) -> None:
-    """Background pass: refresh the roster, I2P torrents and the audit trail."""
+    """Background pass: refresh the roster, I2P torrents, peers and the audit log."""
     settings = services.settings
     while True:
         try:
@@ -549,6 +685,13 @@ def sync_loop(services: Services) -> None:
             services.roster.reload()
             if services.roster.persist(services.roster.merged()):
                 LOG.info("Roster updated: %d bots", services.roster.count())
+            forum_summary = sync_forum(services)
+            if forum_summary["accepted"]:
+                LOG.info(
+                    "Federated %d new posts from %d peers",
+                    forum_summary["accepted"],
+                    forum_summary["peers"],
+                )
             for magnet in parse_magnets(services):
                 if magnet in services.i2p.added():
                     continue

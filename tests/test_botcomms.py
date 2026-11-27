@@ -16,7 +16,13 @@ from i2cncit.botcomms import BotClient, close_pools
 from i2cncit.config import Settings
 from i2cncit.scope import EngagementScope
 
-ROOT = Path(tempfile.mkdtemp(prefix="i2cncit-botcomms-"))
+_ROOT_TMP = tempfile.TemporaryDirectory(prefix="ROOT-")
+ROOT = Path(_ROOT_TMP.name)
+
+
+def tearDownModule():
+    _ROOT_TMP.cleanup()
+
 TOKEN = "bot-test-token"
 
 
@@ -31,6 +37,7 @@ def settings(**overrides):
         "magnet_file": base / "magnet_links.txt",
         "audit_file": base / "audit.log",
         "scope_file": None,
+        "db_file": base / "unit.db",
         "token": TOKEN,
         "http_timeout": 2.0,
         "bot_retries": 1,

@@ -25,7 +25,13 @@ logging.getLogger("i2cncit").setLevel(logging.CRITICAL)
 logging.getLogger("werkzeug").setLevel(logging.CRITICAL)
 
 TOKEN = "unit-test-token"
-ROOT = Path(tempfile.mkdtemp(prefix="i2cncit-app-"))
+_ROOT_TMP = tempfile.TemporaryDirectory(prefix="ROOT-")
+ROOT = Path(_ROOT_TMP.name)
+
+
+def tearDownModule():
+    _ROOT_TMP.cleanup()
+
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 SCOPE = {
@@ -53,6 +59,7 @@ def build(scope_required: bool = True, remote_addr: str = "10.0.0.9", **override
         magnet_file=base / "magnet_links.txt",
         audit_file=base / "audit.log",
         scope_file=scope_file,
+        db_file=base / "unit.db",
         token=TOKEN,
         operator="unit-test",
         scope_required=scope_required,
@@ -319,6 +326,7 @@ class RegistrationAddressTests(Base):
             magnet_file=self.base / "magnet_links.txt",
             audit_file=self.base / "audit.log",
             scope_file=self.base / "scope.json",
+            db_file=self.base / "unit.db",
             token=TOKEN,
             auto_register_remote_addr=False,
         )
@@ -375,6 +383,7 @@ class ConfigValidationTests(unittest.TestCase):
             "magnet_file": base / "m",
             "audit_file": None,
             "scope_file": None,
+            "db_file": base / "unit.db",
         }
         with self.assertRaises(ConfigError):
             Settings(**kwargs, port=0)

@@ -10,7 +10,13 @@ from pathlib import Path
 
 from i2cncit.scope import EngagementScope
 
-ROOT = Path(tempfile.mkdtemp(prefix="i2cncit-scope-"))
+_ROOT_TMP = tempfile.TemporaryDirectory(prefix="ROOT-")
+ROOT = Path(_ROOT_TMP.name)
+
+
+def tearDownModule():
+    _ROOT_TMP.cleanup()
+
 
 
 def write(name: str, payload) -> Path:

@@ -23,6 +23,8 @@ import logging
 from flask import (
     Blueprint,
     Response,
+    abort,
+    current_app,
     redirect,
     request,
     url_for,
@@ -481,10 +483,160 @@ def _page(html: str, csrf: str = "") -> Response:
             csrf=csrf,
             title="dashboard",
             action=url_for("webui.login"),
+            totp_action=url_for("webui.login_totp"),
             logout=url_for("webui.logout"),
         ),
         mimetype="text/html",
     )
+
+
+# --------------------------------------------------------------------------
+# operator-mode login helpers
+# --------------------------------------------------------------------------
+
+OPERATOR_LOGIN_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>i2cncit — sign in</title>
+<link rel="stylesheet" href="{css}">
+</head>
+<body class="login">
+<main class="login-card">
+  <h1>i2cncit <span class="muted">dashboard</span></h1>
+  {error}
+  <form method="post" action="{action}" autocomplete="off">
+    <label for="username">Operator</label>
+    <input id="username" name="username" type="text" autofocus required
+           autocomplete="username" spellcheck="false">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" required
+           autocomplete="current-password">
+    <button type="submit">Sign in</button>
+  </form>
+  <p class="muted small">Sessions are audited. Locking out every browser is a
+  password change away.</p>
+</main>
+</body>
+</html>
+"""
+
+TOTP_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>i2cncit — two-factor</title>
+<link rel="stylesheet" href="{css}">
+</head>
+<body class="login">
+<main class="login-card">
+  <h1>i2cncit</h1>
+  <p class="muted">{username} — enter the code from your authenticator</p>
+  {error}
+  <form method="post" action="{totp_action}" autocomplete="off">
+    <label for="code">Authenticator code</label>
+    <input id="code" name="code" type="text" inputmode="numeric"
+           autocomplete="one-time-code" pattern="[0-9]*" maxlength="8"
+           required autofocus spellcheck="false">
+    <button type="submit">Verify</button>
+  </form>
+  <p class="muted small">Your password was correct; this step is the second
+  factor. A stolen password alone does not sign you in.</p>
+</main>
+</body>
+</html>
+"""
+
+
+def _services():
+    """The running services, or ``None`` outside an app context."""
+    return current_app.extensions.get("pcnc")
+
+
+def _store():
+    """The operator store, or ``None`` when the database is disabled."""
+    services = _services()
+    return services.store if services else None
+
+
+def _operator_store():
+    """The operator store, raising if the database is not available."""
+    services = _services()
+    if services is None or services.store is None:
+        abort(503, description="operator database is not available")
+    return services.store
+
+
+def _login_page(store, error: str = "", status: int = 200) -> Response:
+    """The right login page for this deployment, with an optional error.
+
+    With operator accounts configured the shared token is *not* offered here:
+    one way in per deployment is simpler to reason about than two credentials
+    that both grant the dashboard. The shared token keeps working as a bearer
+    credential for the CLI, the GUI and the agents.
+    """
+    body = OPERATOR_LOGIN_HTML if store is not None else LOGIN_HTML
+    block = f'<p class="error">{error}</p>' if error else ""
+    response = _page(body.replace("{error}", block), csrf="")
+    response.status_code = status
+    return response
+
+
+def _totp_page(db_session, username: str, error: str = "") -> Response:
+    """The second-factor page.
+
+    The pending session's cookie is set here: the browser needs it to carry the
+    session id back into the verification POST, which is what identifies which
+    operator is proving themselves. Without this the second step has no session
+    to complete and always bails.
+    """
+    body = TOTP_HTML.replace("{username}", username).replace(
+        "{error}", f'<p class="error">{error}</p>' if error else ""
+    )
+    body = body.replace(
+        '<body class="login">',
+        f'<body class="login" data-session="{db_session.id}">',
+        1,
+    )
+    response = _page(body, csrf=db_session.csrf_token)
+    _set_session_cookie(response, db_session)
+    return response
+
+
+def _set_session_cookie(response: Response, db_session) -> None:
+    """Attach the opaque session id to a response as a hardened cookie."""
+    response.set_cookie(
+        auth_mod.SESSION_COOKIE_NAME,
+        db_session.id,
+        httponly=True,
+        samesite="Strict",
+        secure=_request_is_secure(),
+        max_age=_session_ttl_minutes() * 60,
+        path="/",
+    )
+
+
+def _signed_in(db_session) -> Response:
+    """Sign in: set the session cookie and the CSRF header for the first call."""
+    response = redirect(url_for("webui.dashboard"))
+    _set_session_cookie(response, db_session)
+    response.headers["X-CSRF-Token"] = db_session.csrf_token
+    return response
+
+
+def _request_is_secure() -> bool:
+    """True when the request came over TLS, or is tunnelled as if it did."""
+    if (request.headers.get("X-Forwarded-Proto") or "").lower() == "https":
+        return True
+    return request.is_secure
+
+
+def _session_ttl_minutes() -> int:
+    """How long a dashboard session lives, from the settings."""
+    services = _services()
+    return services.settings.session_ttl_minutes if services else 60
 
 
 # --------------------------------------------------------------------------
@@ -509,53 +661,129 @@ def script() -> Response:
 
 @bp.route("/login", methods=["GET", "POST"])
 def login():
-    """Exchange the access token for a signed session cookie."""
+    """Sign in with the shared token, or as an operator with 2FA.
+
+    Which form you get depends on the deployment: with no operator accounts
+    configured the token box is the way in, which is the historical behaviour.
+    Once an operator exists, the dashboard takes a username and password, and a
+    TOTP step follows for anyone with a second factor enrolled.
+    """
     token = auth_mod.configured_token()
+    store = _store()
+    store = store if store and store.list_operators() else None
 
     if request.method == "GET":
-        if auth_mod.authed(token):
+        if auth_mod.authed():
             return redirect(url_for("webui.dashboard"))
-        return _page(LOGIN_HTML.replace("{error}", ""), csrf="")
+        return _login_page(store)
 
     if not LOGIN_LIMIT.allow("login", request.remote_addr or "unknown"):
         LOG.warning("Login throttled for %s", request.remote_addr)
-        return (
-            _page(
-                LOGIN_HTML.replace(
-                    "{error}",
-                    '<p class="error">Too many attempts. Wait a minute.</p>',
-                ),
-                csrf="",
-            ),
-            429,
+        return _login_page(store, "Too many attempts. Wait a minute.", status=429)
+
+    if store is None:
+        # Shared-token mode.
+        if not auth_mod.matches(token, request.form.get("token", "")):
+            LOG.warning("Failed dashboard login from %s", request.remote_addr)
+            return _login_page(None, "That token was not accepted.", status=401)
+        LOG.info("Dashboard sign-in (shared token) from %s", request.remote_addr)
+        return _signed_in(_operator_store().create_session(None, kind="web"))
+
+    # Operator mode: password first.
+    username = request.form.get("username", "")
+    ok, reason, operator = store.authenticate(
+        username, request.form.get("password", "")
+    )
+    if not ok or operator is None:
+        LOG.warning(
+            "Failed login for %r from %s (%s)", username, request.remote_addr, reason
+        )
+        message = "Incorrect username or password."
+        if reason == "locked":
+            message = "Account locked after too many failed attempts. Try later."
+        elif reason == "disabled":
+            message = "That account is disabled."
+        return _login_page(store, message, status=401)
+
+    if operator.two_factor_required:
+        # The pending session records *which* operator is proving themselves,
+        # so the second step never trusts a value from the client.
+        pending = store.create_session(
+            operator.id,
+            kind="web",
+            pending_totp=True,
+            user_agent=request.headers.get("User-Agent"),
+            source=request.remote_addr,
+            lifetime_minutes=_session_ttl_minutes(),
+        )
+        LOG.info("Password accepted for %s; awaiting 2FA", operator.username)
+        return _totp_page(pending, operator.username)
+
+    db_session = store.create_session(
+        operator.id,
+        kind="web",
+        user_agent=request.headers.get("User-Agent"),
+        source=request.remote_addr,
+        lifetime_minutes=_session_ttl_minutes(),
+    )
+    store.touch_login(operator.id)
+    LOG.info("Dashboard sign-in: %s", operator.username)
+    return _signed_in(db_session)
+
+
+@bp.route("/login/totp", methods=["POST"])
+def login_totp():
+    """Complete the second factor for a pending session.
+
+    The operator comes from the session row, never from the form: a hidden
+    field is just as forgeable as any other client input.
+    """
+    store = _store()
+    session_id = auth_mod.session_id_from_cookie()
+    db_session = store.live_session(session_id) if store else None
+    if db_session is None or not db_session.pending_totp or not db_session.operator_id:
+        return redirect(url_for("webui.login"))
+
+    operator = store.get_operator_by_id(db_session.operator_id)
+    if operator is None:
+        store.revoke_session(session_id)
+        return redirect(url_for("webui.login"))
+
+    code = request.form.get("code", "")
+    if not store.verify_totp(operator, code):
+        store.revoke_session(session_id)
+        LOG.warning("Failed 2FA for %s", operator.username)
+        return _login_page(
+            store, "That code was not accepted. Start again.", status=401
         )
 
-    # A browser submits the token in the form body, not a header, so it is
-    # compared directly against the configured token.
-    presented = request.form.get("token", "")
-    if not auth_mod.matches(token, presented):
-        LOG.warning("Failed dashboard login from %s", request.remote_addr)
-        return (
-            _page(
-                LOGIN_HTML.replace(
-                    "{error}", '<p class="error">That token was not accepted.</p>'
-                ),
-                csrf="",
-            ),
-            401,
-        )
-
-    csrf = auth_mod.establish_session(token)["csrf"]
-    LOG.info("Dashboard sign-in from %s", request.remote_addr)
-    response = redirect(url_for("webui.dashboard"))
-    response.headers["X-CSRF-Token"] = csrf
-    return response
+    store.complete_pending_totp(session_id, operator.id)
+    store.touch_login(operator.id)
+    LOG.info("Dashboard sign-in (2FA): %s", operator.username)
+    return redirect(url_for("webui.dashboard"))
 
 
 @bp.route("/logout", methods=["GET", "POST"])
 def logout():
-    auth_mod.clear_session()
-    return redirect(url_for("webui.login"))
+    """Sign out: revoke the session row, then drop the cookie.
+
+    Revoking the row is the part that matters — the cookie is only a copy of
+    the session id, so a captured cookie stops working the moment this runs,
+    rather than living until it expires.
+    """
+    store = _store()
+    context = auth_mod.resolve()
+    if store is not None and context.session_id:
+        store.revoke_session(context.session_id)
+        LOG.info("Dashboard sign-out: %s", context.label)
+    response = redirect(url_for("webui.login"))
+    response.delete_cookie(
+        auth_mod.SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="Strict",
+    )
+    return response
 
 
 # --------------------------------------------------------------------------
@@ -566,7 +794,7 @@ def logout():
 @bp.route("/")
 def dashboard():
     """The dashboard page. Data comes from the JSON API over the session."""
-    if not auth_mod.authed(auth_mod.configured_token()):
+    if not auth_mod.authed():
         return redirect(url_for("webui.login"))
     # The page embeds this session's CSRF token, which the JS sends back on
     # every state-changing call. The access token itself is never rendered.

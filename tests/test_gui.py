@@ -148,23 +148,38 @@ class ScopeWarningsTests(unittest.TestCase):
 
     def test_loaded_scope_produces_no_warnings(self) -> None:
         self.assertEqual(
-            scope_warnings({"loaded": True, "engagement": {"id": "X"},
-                          "enforced": True, "targets": ["10.0.0.5"], "ranges": []}),
+            scope_warnings(
+                {
+                    "loaded": True,
+                    "engagement": {"id": "X"},
+                    "enforced": True,
+                    "targets": ["10.0.0.5"],
+                    "ranges": [],
+                }
+            ),
             [],
         )
 
     def test_expired_engagement_warns(self) -> None:
         warnings = scope_warnings(
-            {"loaded": True, "engagement": {"id": "X", "expired": True,
-                                           "expires": "2020-01-01"},
-             "targets": ["10.0.0.5"], "ranges": []}
+            {
+                "loaded": True,
+                "engagement": {"id": "X", "expired": True, "expires": "2020-01-01"},
+                "targets": ["10.0.0.5"],
+                "ranges": [],
+            }
         )
         self.assertTrue(any("expired" in w for w in warnings))
 
     def test_enforced_but_empty_scope_warns(self) -> None:
         warnings = scope_warnings(
-            {"loaded": True, "enforced": True, "targets": [], "ranges": [],
-             "engagement": {"id": "X"}}
+            {
+                "loaded": True,
+                "enforced": True,
+                "targets": [],
+                "ranges": [],
+                "engagement": {"id": "X"},
+            }
         )
         self.assertTrue(any("authorises no targets" in w for w in warnings))
 

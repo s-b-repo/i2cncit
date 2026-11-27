@@ -18,7 +18,8 @@
 | `cli.py` | Operator CLI launcher (`python3 cli.py <command>`) |
 | `gui.py` | Local operator GUI launcher (`python3 gui.py`) |
 | `examplebotforvictim.py` | Reference agent |
-| `tests/` | 161 unit tests |
+| `Dockerfile`, `docker-compose.yml`, `.env.example`, `docs/DEPLOY.md` | containerised deployment |
+| `tests/` | 298 unit tests |
 
 Every C2 server can **share its bot roster with other C2 servers** by
 publishing a `.txt` file through I2P's `i2psnark` and handing out the magnet
@@ -41,8 +42,14 @@ i2cncit/
 ├── i2p.py         I2P router console integration
 ├── app.py         Flask application factory and start-up
 ├── api.py         shared HTTP client used by the CLI and the GUI
-├── auth.py        bearer-token and dashboard-session authentication
-├── webui.py       browser dashboard
+├── auth.py        bearer-token, API-token and dashboard-session auth
+├── crypto.py      key manager, AES-256-GCM, key rotation
+├── db.py          SQLite schema for operators, tokens, sessions
+├── operators.py   accounts, argon2id passwords, TOTP, tokens
+├── forum.py       federated board: identities, signed posts, PoW
+├── forum_store.py board storage and the federation gate
+├── forum_federation.py pull-based peer sync over I2P
+├── webui.py       browser dashboard (2FA login)
 ├── cli.py         operator CLI
 └── gui.py         local operator GUI
 ```
@@ -83,7 +90,9 @@ agent. **There is no default token and no recovery path** — if you lose it,
 generate a new one and update the agents.
 
 A worked example with curl equivalents lives in
-[`docs/EXAMPLES.md`](docs/EXAMPLES.md).
+[`docs/EXAMPLES.md`](docs/EXAMPLES.md). To run it as a container — which is
+the recommended way to run anything longer than an afternoon — see
+[`docs/DEPLOY.md`](docs/DEPLOY.md).
 
 ---
 
@@ -353,6 +362,13 @@ Anything with a default is optional.
 | `C2_CMD_MAX_LEN` | `4096` | Maximum command length. |
 | `C2_BODY_MAX_BYTES` | `65536` | Maximum request body (413 above it). |
 | `C2_LOG_LEVEL` | `INFO` | Logging verbosity. |
+| `C2_DB` | `./i2cncit.db` | Operator / token / session database. |
+| `C2_DB_ENABLED` | `1` | `0` disables the database: shared token only. |
+| `C2_DB_REQUIRED` | `0` | `1` fails start-up if the database cannot be opened. |
+| `C2_MASTER_KEY` | unset | Base64 32-byte master key. **Required to store any secret.** |
+| `C2_MASTER_KEY_FILE` | unset | Read the master key from a file instead. |
+| `C2_MASTER_PASSPHRASE` | unset | Derive the master key from a passphrase instead. |
+| `C2_FORUM_DIFFICULTY` | `20` | Proof-of-work difficulty for federation posts. |
 
 ### CLI
 
@@ -441,16 +457,16 @@ Two hot paths got measurably cheaper, and neither changes who gets contacted:
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 161 tests, no sockets needed
+python3 -m unittest discover -s tests -v     # 298 tests, no sockets needed
 ruff check .                                 # lint
 ```
 
 The suite covers settings validation, identifier/command/address policy, the
 outbound-URL policy including `.i2p` routing, roster and command store caching,
-scope enforcement (fail-closed, malformed files, CIDR/IPv6, I2P names), the
-audit trail, auth on every endpoint, rate limiting, retry behaviour, the bot
-client's policy gating, the GUI's view model and controller, and the
-dashboard's login, session, CSRF and scope paths.
+scope enforcement, the audit trail, auth on every endpoint, rate limiting,
+retry behaviour, the GUI's view model, the dashboard's login/session/CSRF, the
+key manager and both rotation paths, account lockout, 2FA and API tokens, and
+the federated board's signatures, proof of work and peer gate.
 
 ---
 

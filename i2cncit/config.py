@@ -90,6 +90,7 @@ class Settings:
     magnet_file: Path
     audit_file: Path | None
     scope_file: Path | None
+    db_file: Path
 
     # --- listener -------------------------------------------------------
     host: str = "127.0.0.1"
@@ -130,6 +131,13 @@ class Settings:
     # Refuse to dial or register targets that are not in the engagement
     # scope. This is what stops an unscoped C2 probing out-of-scope hosts.
     scope_required: bool = True
+    # The operator/token/session database. Enabled unless explicitly off:
+    # with no operators in it, the shared token keeps working unchanged.
+    db_enabled: bool = True
+    db_required: bool = False
+    session_ttl_minutes: int = 60
+    # Proof-of-work difficulty for federation posts: leading zero bits.
+    forum_difficulty: int = 20
     audit_fsync: bool = False
 
     # --- transport ------------------------------------------------------
@@ -146,6 +154,7 @@ class Settings:
             ("body_max_bytes", self.body_max_bytes, 1, None),
             ("command_rate_limit", self.command_rate_limit, 1, None),
             ("poll_rate_limit", self.poll_rate_limit, 1, None),
+            ("session_ttl_minutes", self.session_ttl_minutes, 1, None),
         )
         for name, value, low, high in checks:
             if value < low or (high is not None and value > high):
@@ -162,6 +171,10 @@ class Settings:
             raise ConfigError("tls_cert requires tls_key")
         if self.tls_key and not self.tls_cert:
             raise ConfigError("tls_key requires tls_cert")
+        if not 0 <= self.forum_difficulty <= 40:
+            raise ConfigError(
+                f"forum_difficulty must be 0..40, got {self.forum_difficulty}"
+            )
 
     @property
     def tls_enabled(self) -> bool:
@@ -195,6 +208,12 @@ class Settings:
         scope_raw = os.environ.get("C2_SCOPE_FILE", "").strip()
         scope_file = (base / scope_raw).resolve() if scope_raw else base / "scope.json"
 
+        db_file: Path
+        db_raw = os.environ.get("C2_DB", "").strip()
+        db_file = (
+            (base / db_raw).resolve() if db_raw else (base / "i2cncit.db").resolve()
+        )
+
         return cls(
             base_dir=base,
             shared_dir=_env_path("C2_SHARED_DIR", base / "shared_bots", base),
@@ -203,6 +222,11 @@ class Settings:
             magnet_file=_env_path("C2_MAGNET_FILE", base / "magnet_links.txt", base),
             audit_file=audit_file,
             scope_file=scope_file,
+            db_file=db_file,
+            db_enabled=_env_flag("C2_DB_ENABLED", True),
+            db_required=_env_flag("C2_DB_REQUIRED", False),
+            session_ttl_minutes=_env_int("C2_SESSION_TTL_MINUTES", 60),
+            forum_difficulty=_env_int("C2_FORUM_DIFFICULTY", 20),
             host=_env("C2_HOST", "127.0.0.1"),
             port=_env_int("C2_PORT", 8080),
             token=token,

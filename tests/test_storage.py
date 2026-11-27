@@ -11,7 +11,13 @@ from pathlib import Path
 
 from i2cncit.storage import CommandStore, RosterStore, atomic_write_json, read_json
 
-ROOT = Path(tempfile.mkdtemp(prefix="i2cncit-storage-"))
+_ROOT_TMP = tempfile.TemporaryDirectory(prefix="ROOT-")
+ROOT = Path(_ROOT_TMP.name)
+
+
+def tearDownModule():
+    _ROOT_TMP.cleanup()
+
 
 
 def roster(tmp: Path | None = None) -> RosterStore:

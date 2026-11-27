@@ -1,0 +1,46 @@
+# i2cncit control server.
+#
+#   cp .env.example .env && $EDITOR .env
+#   docker compose up -d
+#   docker compose exec i2cncit python3 cli.py --target 127.0.0.1 status
+#
+# The bind address on the host is 127.0.0.1 on purpose: this container holds the
+# credentials for every bot in the engagement. Do not publish it on 0.0.0.0
+# without TLS in front of it.
+
+services:
+  i2cncit:
+    build: .
+    image: i2cncit:latest
+    container_name: i2cncit
+    restart: unless-stopped
+    # Loopback only, so the dashboard and API are not exposed off-box.
+    ports:
+      - "127.0.0.1:${C2_PORT:-8080}:8080"
+    environment:
+      # All secrets come from .env, which is git-ignored.
+      C2_TOKEN: ${C2_TOKEN:?set C2_TOKEN in .env}
+      C2_MASTER_KEY: ${C2_MASTER_KEY:?set C2_MASTER_KEY in .env}
+      C2_SECRET_KEY: ${C2_SECRET_KEY:?set C2_SECRET_KEY in .env}
+      C2_HOST: 0.0.0.0
+      C2_PORT: 8080
+      C2_OPERATOR: ${C2_OPERATOR:-operator}
+      C2_ALLOW_PRIVATE_TARGETS: ${C2_ALLOW_PRIVATE_TARGETS:-0}
+      C2_ALLOWED_PORTS: ${C2_ALLOWED_PORTS:-80,8080}
+    volumes:
+      # Everything mutable lives here: database, rosters, audit trail, scope.
+      - i2cncit-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  i2cncit-data:

@@ -9,7 +9,13 @@ from pathlib import Path
 
 from i2cncit.audit import AuditLog
 
-ROOT = Path(tempfile.mkdtemp(prefix="i2cncit-audit-"))
+_ROOT_TMP = tempfile.TemporaryDirectory(prefix="ROOT-")
+ROOT = Path(_ROOT_TMP.name)
+
+
+def tearDownModule():
+    _ROOT_TMP.cleanup()
+
 
 
 class AuditLogTests(unittest.TestCase):

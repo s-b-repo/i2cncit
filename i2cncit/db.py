@@ -1,0 +1,446 @@
+"""SQLite storage for operators, API tokens and sessions.
+
+The database is additive: ``bots.txt``, ``commands.json``, the peer rosters and
+the file audit trail all stay exactly where they were. This holds the things
+the old flat layout could not express — who an operator is, which API tokens
+exist, when they expire, and which browser sessions are live.
+
+Why SQLite: no server to run, no connection string to secure, and it works
+inside the container with a mounted volume. It also gives real transactions
+for the writes that must not interleave — token revoke, password change, DEK
+rotation.
+
+The file itself is **not** encrypted (SQLCipher is not a dependency). Secrets
+*inside* it are encrypted under the data-encryption key, and that key is not in
+the file. Together with volume-level encryption that is a reasonable posture
+for a red-team controller; see SECURITY.md for the boundary.
+"""
+
+from __future__ import annotations
+
+import logging
+import secrets
+import sqlite3
+import threading
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from .crypto import KeyManager, KeyRing
+
+LOG = logging.getLogger("i2cncit.db")
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_info (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    version    INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS keyring (
+    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    kek_salt         BLOB NOT NULL,
+    wrapped_dek      TEXT NOT NULL,
+    dek_version      INTEGER NOT NULL,
+    updated_at       TEXT NOT NULL,
+    -- The previous key is kept here only while a rotation is running, so an
+    -- interrupted rotation is still recoverable.
+    wrapped_dek_old  TEXT,
+    dek_old_version  INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS operators (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    username       TEXT NOT NULL UNIQUE,
+    password_hash  TEXT NOT NULL,
+    totp_secret    TEXT,                 -- sealed with the DEK
+    totp_confirmed INTEGER NOT NULL DEFAULT 0,
+    role           TEXT NOT NULL DEFAULT 'operator',
+    disabled       INTEGER NOT NULL DEFAULT 0,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until   TEXT,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    last_login_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    operator_id INTEGER NOT NULL REFERENCES operators(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    token_hash  TEXT NOT NULL,           -- argon2id digest, not the token
+    prefix      TEXT NOT NULL,           -- first characters, for display only
+    role        TEXT NOT NULL DEFAULT 'operator',
+    created_at  TEXT NOT NULL,
+    expires_at  TEXT,
+    last_used_at TEXT,
+    revoked_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id          TEXT PRIMARY KEY,       -- opaque random id, held by the cookie
+    operator_id INTEGER REFERENCES operators(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL DEFAULT 'web',
+    csrf_token  TEXT NOT NULL,
+    pending_totp INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    expires_at  TEXT NOT NULL,
+    last_seen_at TEXT,
+    revoked_at  TEXT,
+    user_agent  TEXT,
+    source      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_tokens_hash ON api_tokens(token_hash);
+CREATE INDEX IF NOT EXISTS idx_tokens_operator ON api_tokens(operator_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_operator ON sessions(operator_id);
+"""
+
+
+class DatabaseError(Exception):
+    """The database could not be opened, migrated, or written."""
+
+
+# --------------------------------------------------------------------------
+# timestamps
+# --------------------------------------------------------------------------
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(moment: datetime) -> str:
+    return moment.isoformat(timespec="milliseconds")
+
+
+def parse_iso(text: str | None) -> datetime | None:
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _aware(moment: datetime) -> datetime:
+    """Treat a naive datetime as UTC, so arithmetic across rows is sane."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+# --------------------------------------------------------------------------
+# rows
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Operator:
+    id: int
+    username: str
+    password_hash: str
+    totp_secret: str | None
+    totp_confirmed: bool
+    role: str
+    disabled: bool
+    failed_attempts: int
+    locked_until: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    last_login_at: datetime | None
+
+    @property
+    def two_factor_required(self) -> bool:
+        return self.totp_confirmed
+
+
+@dataclass(frozen=True)
+class ApiToken:
+    id: int
+    operator_id: int
+    name: str
+    prefix: str
+    role: str
+    created_at: datetime
+    expires_at: datetime | None
+    last_used_at: datetime | None
+    revoked: bool
+
+    @property
+    def expired(self) -> bool:
+        return self.expires_at is not None and utcnow() >= _aware(self.expires_at)
+
+    @property
+    def active(self) -> bool:
+        return not self.revoked and not self.expired
+
+
+@dataclass(frozen=True)
+class Session:
+    id: str
+    operator_id: int | None
+    kind: str
+    csrf_token: str
+    pending_totp: bool
+    created_at: datetime
+    expires_at: datetime
+    last_seen_at: datetime | None
+    revoked: bool
+    user_agent: str | None
+    source: str | None
+
+    @property
+    def expired(self) -> bool:
+        return utcnow() >= _aware(self.expires_at)
+
+    @property
+    def live(self) -> bool:
+        return not self.revoked and not self.expired
+
+
+# --------------------------------------------------------------------------
+# database
+# --------------------------------------------------------------------------
+
+
+class _KeyRingStore:
+    """Bridges :class:`crypto.KeyManager` to the ``keyring`` table."""
+
+    def __init__(self, db: Database):
+        self._db = db
+
+    def read(self) -> KeyRing | None:
+        row = self._db.query_one(
+            "SELECT kek_salt, wrapped_dek, dek_version, updated_at, "
+            "wrapped_dek_old, dek_old_version FROM keyring WHERE id = ?",
+            (1,),
+        )
+        if row is None:
+            return None
+        return KeyRing(
+            kek_salt=bytes(row["kek_salt"]),
+            wrapped_dek=row["wrapped_dek"],
+            dek_version=row["dek_version"],
+            updated_at=row["updated_at"],
+            wrapped_dek_old=row["wrapped_dek_old"],
+            dek_old_version=row["dek_old_version"],
+        )
+
+    def create(self, ring: KeyRing) -> None:
+        self._db.execute(
+            "INSERT INTO keyring (id, kek_salt, wrapped_dek, dek_version, "
+            "updated_at, wrapped_dek_old, dek_old_version) "
+            "VALUES (1, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET kek_salt = excluded.kek_salt, "
+            "wrapped_dek = excluded.wrapped_dek, "
+            "dek_version = excluded.dek_version, updated_at = excluded.updated_at, "
+            "wrapped_dek_old = excluded.wrapped_dek_old, "
+            "dek_old_version = excluded.dek_old_version",
+            (
+                ring.kek_salt,
+                ring.wrapped_dek,
+                ring.dek_version,
+                ring.updated_at,
+                ring.wrapped_dek_old,
+                ring.dek_old_version,
+            ),
+        )
+
+
+class Database:
+    """One connection per thread, WAL mode, and a lock for writes.
+
+    SQLite connections are not shareable across threads, and Flask serves each
+    request on a different worker thread. ``threading.local`` gives each thread
+    its own connection; the write serialisation is left to SQLite itself in WAL
+    mode, which allows readers to proceed during a write.
+    """
+
+    def __init__(self, path: Path, *, autocommit: bool = True):
+        self.path = path
+        self.autocommit = autocommit
+        self._local = threading.local()
+        self._migrated = False
+        self._migrate_lock = threading.Lock()
+
+    # -- connections -----------------------------------------------------
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=15000")
+        return conn
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._connect()
+            self._local.conn = conn
+        return conn
+
+    def close(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._local.conn = None
+
+    # -- schema ----------------------------------------------------------
+
+    def migrate(self) -> None:
+        """Create the schema if needed. Idempotent and safe to call on start."""
+        with self._migrate_lock:
+            if self._migrated:
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = self.conn
+            conn.executescript(SCHEMA)
+            row = conn.execute(
+                "SELECT version FROM schema_info WHERE id = 1"
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO schema_info (id, version, created_at) VALUES (1, ?, ?)",
+                    (SCHEMA_VERSION, iso(utcnow())),
+                )
+                LOG.info("Created database schema at %s", self.path)
+            self._migrated = True
+
+    @property
+    def exists(self) -> bool:
+        return self.path.exists() and (self.path.stat().st_size > 0)
+
+    # -- queries ---------------------------------------------------------
+
+    def query_all(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        return self.conn.execute(sql, tuple(params)).fetchall()
+
+    def query_one(self, sql: str, params: Iterable[Any] = ()):
+        return self.conn.execute(sql, tuple(params)).fetchone()
+
+    def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+        """A single write, already committed (``isolation_level=None``)."""
+        return self.conn.execute(sql, tuple(params))
+
+    def transaction(self) -> _Transaction:
+        return _Transaction(self.conn)
+
+    # -- keyring ---------------------------------------------------------
+
+    def keyring(self) -> _KeyRingStore:
+        return _KeyRingStore(self)
+
+    def key_manager(self) -> KeyManager:
+        return KeyManager(self.keyring())
+
+
+class _Transaction:
+    """Group statements so a failure cannot leave a half-written row."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def __enter__(self) -> sqlite3.Connection:
+        self.conn.execute("BEGIN IMMEDIATE")
+        return self.conn
+
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        if exc_type is None:
+            self.conn.execute("COMMIT")
+        else:
+            with suppress(sqlite3.Error):  # pragma: no cover - already rolled back
+                self.conn.execute("ROLLBACK")
+        return False
+
+
+# --------------------------------------------------------------------------
+# helpers shared by the operator layer
+# --------------------------------------------------------------------------
+
+
+def new_session_id() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def new_csrf_token() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def row_to_operator(row: sqlite3.Row) -> Operator:
+    return Operator(
+        id=row["id"],
+        username=row["username"],
+        password_hash=row["password_hash"],
+        totp_secret=row["totp_secret"],
+        totp_confirmed=bool(row["totp_confirmed"]),
+        role=row["role"],
+        disabled=bool(row["disabled"]),
+        failed_attempts=row["failed_attempts"],
+        locked_until=parse_iso(row["locked_until"]),
+        created_at=parse_iso(row["created_at"]) or utcnow(),
+        updated_at=parse_iso(row["updated_at"]) or utcnow(),
+        last_login_at=parse_iso(row["last_login_at"]),
+    )
+
+
+def row_to_token(row: sqlite3.Row) -> ApiToken:
+    return ApiToken(
+        id=row["id"],
+        operator_id=row["operator_id"],
+        name=row["name"],
+        prefix=row["prefix"],
+        role=row["role"],
+        created_at=parse_iso(row["created_at"]) or utcnow(),
+        expires_at=parse_iso(row["expires_at"]),
+        last_used_at=parse_iso(row["last_used_at"]),
+        revoked=bool(row["revoked_at"]),
+    )
+
+
+def row_to_session(row: sqlite3.Row) -> Session:
+    return Session(
+        id=row["id"],
+        operator_id=row["operator_id"],
+        kind=row["kind"],
+        csrf_token=row["csrf_token"],
+        pending_totp=bool(row["pending_totp"]),
+        created_at=parse_iso(row["created_at"]) or utcnow(),
+        expires_at=parse_iso(row["expires_at"]) or utcnow(),
+        last_seen_at=parse_iso(row["last_seen_at"]),
+        revoked=bool(row["revoked_at"]),
+        user_agent=row["user_agent"],
+        source=row["source"],
+    )
+
+
+def open_database(settings) -> tuple[Database, KeyManager]:
+    """Open (creating if needed) the database and its key manager."""
+    path = Path(settings.db_file)
+    db = Database(path)
+    db.migrate()
+    return db, db.key_manager()
+
+
+__all__ = [
+    "ApiToken",
+    "Database",
+    "DatabaseError",
+    "Operator",
+    "SCHEMA_VERSION",
+    "Session",
+    "iso",
+    "new_csrf_token",
+    "new_session_id",
+    "open_database",
+    "parse_iso",
+    "row_to_operator",
+    "row_to_session",
+    "row_to_token",
+    "utcnow",
+]

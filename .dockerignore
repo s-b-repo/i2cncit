@@ -1,0 +1,30 @@
+.git
+.github
+docs
+tests
+
+# Operator state must never enter an image: it holds the roster, the audit
+# trail and, potentially, a scope file naming your client.
+bots.txt
+commands.json
+magnet_links.txt
+audit.log
+scope.json
+c2_ips.json
+i2cncit.db
+shared_bots
+__pycache__
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.pem
+*.key
+
+# Local caches
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
