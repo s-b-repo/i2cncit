@@ -16,8 +16,9 @@
 | `i2cncit/` | The framework: control server, storage, scope, audit, I2P, CLI |
 | `pcnc.py` | Server launcher (`python3 pcnc.py`, or `python3 -m i2cncit`) |
 | `cli.py` | Operator CLI launcher (`python3 cli.py <command>`) |
+| `gui.py` | Local operator GUI launcher (`python3 gui.py`) |
 | `examplebotforvictim.py` | Reference agent |
-| `tests/` | 119 unit tests |
+| `tests/` | 139 unit tests |
 
 Every C2 server can **share its bot roster with other C2 servers** by
 publishing a `.txt` file through I2P's `i2psnark` and handing out the magnet
@@ -39,7 +40,9 @@ i2cncit/
 ├── botcomms.py    authenticated, retrying bot calls
 ├── i2p.py         I2P router console integration
 ├── app.py         Flask application factory and start-up
-└── cli.py         operator CLI
+├── api.py         shared HTTP client used by both the CLI and the GUI
+├── cli.py         operator CLI
+└── gui.py         local operator GUI
 ```
 
 ---
@@ -66,8 +69,10 @@ export C2_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
 export C2_ALLOW_PRIVATE_TARGETS=1        # if your bots live on RFC1918 ranges
 python3 pcnc.py                          # http://127.0.0.1:8080
 
-# 4. drive it with the CLI
+# 4. drive it — CLI at a prompt, GUI on the workstation
 C2_TOKEN="$C2_TOKEN" python3 cli.py --target 10.0.0.5 status
+C2_TOKEN="$C2_TOKEN" python3 gui.py --target 10.0.0.5             # operator mode
+C2_TOKEN="$C2_TOKEN" python3 gui.py --target 10.0.0.5 --readonly  # view-only
 ```
 
 The generated token is the shared secret between the server, the CLI and every
@@ -214,6 +219,41 @@ with mode `0600`. If the target carries a port (`10.0.0.5:8080`) that port is
 used; otherwise `C2_PORT` is. An I2P destination is dialled through
 `--i2p-proxy` (default `http://127.0.0.1:4444`).
 
+## Local GUI
+
+A Tkinter window for the operator's own screen. It is a **client** of the HTTP
+API — it opens no listener of its own — so every action goes through the same
+authenticated, scope-checked endpoints as the CLI and is audited the same way.
+Nothing the GUI can do is outside what the scope file permits.
+
+```bash
+python3 gui.py --target 10.0.0.5             # operator mode
+python3 gui.py --target 10.0.0.5 --readonly # view-only for a shared screen
+python3 gui.py --refresh 30                  # poll every 30s (default 10)
+```
+
+Tabs: **Bots** (roster, live state, scope flag), **Commands** (send / queue for
+all / push now / clear), **Queue**, **Scope** (engagement in force), **Audit**
+(recent records, denials highlighted).
+
+How it handles the governance rules:
+
+* **Out-of-scope entries are shown and blocked.** A roster entry outside the
+  engagement is rendered `blocked` / `out of scope` rather than hidden, so the
+  operator can see what the server refused.
+* **Scope problems are loud.** An unloaded, empty or expired engagement raises a
+  red banner under the header.
+* **Fleet actions need confirmation.** `Queue for ALL` and `Push to live NOW`
+  open a dialog naming the engagement and the roster size before they run.
+* **Read-only mode disables them entirely.** With `--readonly` the command
+  controls are inert and explain why; the views still refresh.
+* **Every call is off the main thread**, and a dead bot cannot freeze the
+  window; results are marshalled back through a queue.
+
+`--target`, `--token`, `--port`, `--config` and `--i2p-proxy` behave exactly as
+in the CLI. With no display the GUI exits with a readable message rather than a
+traceback, and `cli.py` remains the scripted path.
+
 ---
 
 ## Configuration
@@ -344,15 +384,15 @@ Two hot paths got measurably cheaper, and neither changes who gets contacted:
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 119 tests, no sockets needed
+python3 -m unittest discover -s tests -v     # 139 tests, no sockets needed
 ruff check .                                 # lint
 ```
 
 The suite covers settings validation, identifier/command/address policy, the
 outbound-URL policy including `.i2p` routing, roster and command store caching,
 scope enforcement (fail-closed, malformed files, CIDR/IPv6, I2P names), the
-audit trail, auth on every endpoint, rate limiting, retry behaviour, and the
-bot client's policy gating.
+audit trail, auth on every endpoint, rate limiting, retry behaviour, the bot
+client's policy gating, and the GUI's view model and controller.
 
 ---
 

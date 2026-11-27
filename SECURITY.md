@@ -12,6 +12,13 @@ pentest engagement: infrastructure you own or have written permission to run on.
 | Server → agent | Who ever holds the same `C2_TOKEN`. |
 | C2 ↔ C2 (I2P roster sharing) | **Nobody.** Peer files and magnet links are hostile input. |
 | Agent → server (registration) | The authenticated token holder, **and only if the address it comes from is in the engagement scope.** |
+| Local GUI → server | Same as the CLI: whoever holds the token, and only for what the scope permits. |
+
+The GUI is a client, not a server: it listens on nothing, so it adds no network
+surface. That is deliberate — every action it takes is checked, audited and
+scope-gated by the same code path the CLI uses. A compromise of the GUI
+workstation gets an attacker exactly the access the CLI gives: whatever the
+roster and scope allow, logged in the audit trail under the operator's handle.
 
 The token is the root of trust and the engagement scope is the root of
 authorization. One defines *who may operate the tool*; the other defines

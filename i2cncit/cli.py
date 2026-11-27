@@ -10,14 +10,17 @@ meaningful because every action names its target explicitly.
 
 Examples::
 
-    python3 cli.py bots
-    python3 cli.py --target 10.0.0.5 heartbeat
+    python3 cli.py status
+    python3 cli.py --target 10.0.0.5 bots
     python3 cli.py send lab-pc_0a1b2c3d4e "ps:Get-Date"
     python3 cli.py runall "whoami"
     python3 cli.py push "hostname"
     python3 cli.py clear lab-pc_0a1b2c3d4e
-    python3 cli.py scope --json
+    python3 cli.py scope
     python3 cli.py audit --limit 50
+
+Errors are reported as ``error: <reason>`` on stderr with exit status 2; the
+GUI reads the same API surface through :mod:`i2cncit.api`.
 """
 
 from __future__ import annotations
@@ -29,177 +32,29 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import requests
+from .api import (
+    DEFAULT_CONFIG,
+    DEFAULT_PORT,
+    ApiClient,
+    ApiError,
+    load_targets,
+    load_token,
+    resolve_target,
+    save_targets,
+    valid_target,
+)
 
-from .validation import IDENTIFIER_RE, is_i2p_host, split_host_port
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG = BASE_DIR / "c2_ips.json"
-DEFAULT_PORT = 8080
-DEFAULT_I2P_PROXY = "http://127.0.0.1:4444"
 TIMEOUT = 30
 
 
 # --------------------------------------------------------------------------
-# config
+# output helpers
 # --------------------------------------------------------------------------
-
-
-def load_token() -> str:
-    token = os.environ.get("C2_TOKEN", "").strip()
-    if not token:
-        token_file = os.environ.get("C2_TOKEN_FILE", "").strip()
-        if token_file:
-            try:
-                token = Path(token_file).read_text(encoding="utf-8").strip()
-            except OSError as exc:
-                fail(f"Could not read C2_TOKEN_FILE: {exc}")
-    return token
-
-
-def load_targets(config: Path) -> list[str]:
-    if not config.exists():
-        return []
-    try:
-        data = json.loads(config.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        fail(f"{config.name} is unreadable ({exc}); delete it and re-add targets.")
-    if isinstance(data, dict):
-        data = data.get("targets", [])
-    if not isinstance(data, list):
-        fail(f"{config.name} must contain a list of targets.")
-    return [str(item) for item in data if valid_target(str(item))]
-
-
-def save_targets(config: Path, targets: list[str]) -> None:
-    config.write_text(json.dumps(targets, indent=2) + "\n", encoding="utf-8")
-    config.chmod(0o600)
-
-
-def valid_target(value: str) -> bool:
-    cleaned = value.strip().rstrip("/")
-    if is_i2p_host(cleaned):
-        host = cleaned.split(":", 1)[0]
-        return bool(host.endswith(".i2p")) and len(host) <= 253
-    host, port = split_host_port(cleaned)
-    if not host or port is None:
-        return False
-    return bool(IDENTIFIER_RE.match(host)) and 1 <= port <= 65535
-
-
-def resolve_target(args, config: Path) -> str:
-    target = args.target or args.env_target
-    if target:
-        target = target.strip().rstrip("/")
-    if not target:
-        targets = load_targets(config)
-        if not targets:
-            fail(
-                "No target configured. Pass --target, add one with "
-                f"'targets add <host>', or create {config.name}."
-            )
-        target = targets[0]
-    if not valid_target(target):
-        fail(f"Invalid target: {target!r}")
-    return target
 
 
 def fail(message: str, code: int = 2) -> None:
     print(f"error: {message}", file=sys.stderr)
     raise SystemExit(code)
-
-
-# --------------------------------------------------------------------------
-# API client
-# --------------------------------------------------------------------------
-
-
-class Client:
-    """Thin HTTP client for the C2 API with correct URL handling."""
-
-    def __init__(
-        self, target: str, token: str, port: int, i2p_proxy: str, timeout: int
-    ):
-        self.host = target
-        self.token = token
-        self.timeout = timeout
-        self.port = port
-        self.i2p_proxy = i2p_proxy
-
-    @property
-    def is_i2p(self) -> bool:
-        host, _ = split_host_port(self.host)
-        return bool(host) and is_i2p_host(host)
-
-    @property
-    def base_url(self) -> str:
-        """``http://host[:port]``, using the target's own port when it has one.
-
-        Appending the default port to a target that already carries one is
-        what produced URLs like ``http://10.0.0.5:8080:8080``.
-        """
-        _host, sep, port_text = self.host.rpartition(":")
-        if sep and port_text.isdigit():
-            return f"http://{self.host}"
-        return f"http://{self.host}:{self.port}"
-
-    def headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.token}"} if self.token else {}
-
-    def request(
-        self, method: str, path: str, payload: dict[str, Any] | None = None
-    ) -> Any:
-        proxies = (
-            {"http": self.i2p_proxy, "https": self.i2p_proxy} if self.is_i2p else None
-        )
-        try:
-            response = requests.request(
-                method,
-                f"{self.base_url}{path}",
-                json=payload,
-                headers=self.headers(),
-                timeout=self.timeout,
-                proxies=proxies,
-            )
-        except requests.RequestException as exc:
-            fail(f"Could not reach {self.base_url}{path}: {type(exc).__name__}: {exc}")
-
-        if response.status_code == 401:
-            fail(
-                "401 unauthorized: set C2_TOKEN to the token the server was started with."
-            )
-        if response.status_code == 403:
-            detail = _error_detail(response) or "refused by the server"
-            fail(f"403 forbidden: {detail}")
-        if response.status_code == 429:
-            retry = response.headers.get("Retry-After", "a while")
-            fail(f"429 rate limited by the server; retry in {retry}s.")
-        if response.status_code >= 400:
-            fail(
-                f"HTTP {response.status_code}: {_error_detail(response) or 'unknown error'}"
-            )
-        if not response.content:
-            return {}
-        try:
-            return response.json()
-        except ValueError:
-            fail(f"Server returned non-JSON: {response.text[:200]}")
-        return {}
-
-
-def _error_detail(response: requests.Response) -> str | None:
-    try:
-        data = response.json()
-    except ValueError:
-        return None
-    if isinstance(data, dict):
-        return data.get("error") or data.get("reason") or data.get("detail")
-    return str(data)
-
-
-# --------------------------------------------------------------------------
-# output
-# --------------------------------------------------------------------------
 
 
 def emit(data: Any, as_json: bool, render) -> None:
@@ -293,20 +148,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--target", "-t", help="C2 host[:port] (default: first in c2_ips.json)"
     )
-    parser.add_argument("--env-target", help=argparse.SUPPRESS)
     parser.add_argument(
-        "--port",
-        "-p",
+        "--port", "-p",
         type=int,
         default=int(os.environ.get("C2_PORT", DEFAULT_PORT)),
         help=f"C2 port (default {DEFAULT_PORT})",
     )
-    parser.add_argument(
-        "--token", help="bearer token (default: $C2_TOKEN / $C2_TOKEN_FILE)"
-    )
+    parser.add_argument("--token", help="bearer token (default: $C2_TOKEN / $C2_TOKEN_FILE)")
     parser.add_argument(
         "--i2p-proxy",
-        default=os.environ.get("C2_I2P_HTTP_PROXY", DEFAULT_I2P_PROXY),
+        default=os.environ.get("C2_I2P_HTTP_PROXY", "http://127.0.0.1:4444"),
         help="I2P HTTP proxy used when the target is a .i2p address",
     )
     parser.add_argument(
@@ -380,65 +231,63 @@ def run_cli(argv: list[str] | None = None) -> int:
     if args.command == "targets":
         return handle_targets(args, config)
 
-    target = resolve_target(args, config)
-    client = Client(target, token, args.port, args.i2p_proxy, args.timeout)
-    as_json = args.json
+    try:
+        target = resolve_target(args.target, config)
+    except ApiError as exc:
+        fail(str(exc))
 
-    if args.command == "status":
-        emit(client.request("GET", "/check"), as_json, render_status)
-    elif args.command == "bots":
-        emit(client.request("GET", "/bots"), as_json, render_bots)
-    elif args.command == "heartbeat":
-        emit(client.request("GET", "/heartbeat"), as_json, render_heartbeat)
-    elif args.command == "queue":
-        emit(client.request("GET", "/queue"), as_json, render_queue)
-    elif args.command == "scope":
-        emit(client.request("GET", "/scope"), as_json, render_scope)
-    elif args.command == "audit":
-        data = client.request("GET", f"/audit?limit={args.limit}")
-        emit(data, as_json, render_audit)
-    elif args.command == "send":
-        emit(
-            client.request("POST", "/sendcmd", {"botid": args.botid, "cmd": args.cmd}),
-            as_json,
-            render_simple,
-        )
-    elif args.command == "runall":
-        emit(
-            client.request("POST", "/runall", {"cmd": args.cmd}), as_json, render_simple
-        )
-    elif args.command == "push":
-        emit(
-            client.request("POST", "/broadcast", {"cmd": args.cmd}),
-            as_json,
-            render_simple,
-        )
-    elif args.command == "clear":
-        emit(
-            client.request("POST", "/clearcmd", {"botid": args.botid}),
-            as_json,
-            render_simple,
-        )
-    else:  # pragma: no cover - argparse rejects unknown commands
-        parser.print_help()
-        return 2
+    try:
+        client = ApiClient(target, token, args.port, args.i2p_proxy, args.timeout)
+        as_json = args.json
+
+        if args.command == "status":
+            emit(client.get("/check"), as_json, render_status)
+        elif args.command == "bots":
+            emit(client.get("/bots"), as_json, render_bots)
+        elif args.command == "heartbeat":
+            emit(client.get("/heartbeat"), as_json, render_heartbeat)
+        elif args.command == "queue":
+            emit(client.get("/queue"), as_json, render_queue)
+        elif args.command == "scope":
+            emit(client.get("/scope"), as_json, render_scope)
+        elif args.command == "audit":
+            emit(client.get(f"/audit?limit={args.limit}"), as_json, render_audit)
+        elif args.command == "send":
+            emit(
+                client.post("/sendcmd", {"botid": args.botid, "cmd": args.cmd}),
+                as_json, render_simple,
+            )
+        elif args.command == "runall":
+            emit(client.post("/runall", {"cmd": args.cmd}), as_json, render_simple)
+        elif args.command == "push":
+            emit(client.post("/broadcast", {"cmd": args.cmd}), as_json, render_simple)
+        elif args.command == "clear":
+            emit(
+                client.post("/clearcmd", {"botid": args.botid}), as_json, render_simple
+            )
+        else:  # pragma: no cover - argparse rejects unknown commands
+            parser.print_help()
+            return 2
+        return 0
+    except ApiError as exc:
+        fail(str(exc))
     return 0
 
 
 def handle_targets(args, config: Path) -> int:
-    targets = load_targets(config)
+    try:
+        targets = load_targets(config)
+    except ApiError as exc:
+        fail(str(exc))
+
     sub = args.targets_command
 
     if sub is None or sub == "list":
+        current = args.target or (targets[0] if targets else "")
         if not targets:
             print("No saved targets.")
         for entry in targets:
-            marker = (
-                "*"
-                if entry == (args.target or (targets[0] if targets else ""))
-                else " "
-            )
-            print(f"{marker} {entry}")
+            print(f"{'*' if entry == current else ' '} {entry}")
         return 0
 
     host = args.host.strip().rstrip("/")
@@ -472,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
-__all__ = ["Client", "build_parser", "main", "run_cli"]
+__all__ = ["ApiClient", "ApiError", "build_parser", "main", "run_cli"]
 
 
 if __name__ == "__main__":

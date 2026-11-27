@@ -8,6 +8,7 @@ regressions in the validation and authorisation paths.
 from __future__ import annotations
 
 import json
+import logging
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,12 @@ from i2cncit.app import create_app, registration_address
 from i2cncit.config import Settings
 from i2cncit.errors import ConfigError
 from i2cncit.scope import EngagementScope
+
+# Silence the framework's WARNING output during the suite. This lives here
+# rather than in tests/__init__.py because `unittest discover -s tests` imports
+# the test modules as top-level modules, so the package is never initialised.
+logging.getLogger("i2cncit").setLevel(logging.CRITICAL)
+logging.getLogger("werkzeug").setLevel(logging.CRITICAL)
 
 TOKEN = "unit-test-token"
 ROOT = Path(tempfile.mkdtemp(prefix="i2cncit-app-"))

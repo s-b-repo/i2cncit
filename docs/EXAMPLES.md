@@ -230,3 +230,32 @@ python3 examplebotforvictim.py
 
 On start-up the agent registers, then polls; it executes a queued command once
 per change of the `id` from `/getcmd`.
+
+---
+
+## 12. The local GUI
+
+```bash
+# operator mode
+C2_TOKEN="$C2_TOKEN" python3 gui.py --target 10.0.0.5
+
+# view-only, for a shared screen or a wall display
+C2_TOKEN="$C2_TOKEN" python3 gui.py --target 10.0.0.5 --readonly
+```
+
+What you should see, and what it should refuse to do:
+
+| You see | Because |
+| --- | --- |
+| Header: connection, `[operator]`/`[read-only]`, I2P state, bot count | from `GET /check` |
+| Header: `engagement: PT-2026-0042` | from `GET /check` |
+| A red banner | the scope file is missing, empty or expired (`GET /scope`) |
+| A bot row marked `out of scope` | the server refused to dial it; the GUI shows it rather than hiding it |
+| A bot row marked `blocked` | the GUI will not offer an action on it |
+| `heartbeat: 2 alive` | from `GET /heartbeat` |
+| Denials in the Audit tab, in red | from `GET /audit` |
+| A confirm dialog before a fleet action | it names the engagement and roster size |
+
+Read-only mode disables Send / Queue for ALL / Push / Clear outright and
+explains why, so the window can be left on a screen without being a way to run
+commands by accident. `--refresh` sets the poll interval in seconds.
