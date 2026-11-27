@@ -13,12 +13,35 @@ pentest engagement: infrastructure you own or have written permission to run on.
 | C2 ↔ C2 (I2P roster sharing) | **Nobody.** Peer files and magnet links are hostile input. |
 | Agent → server (registration) | The authenticated token holder, **and only if the address it comes from is in the engagement scope.** |
 | Local GUI → server | Same as the CLI: whoever holds the token, and only for what the scope permits. |
+| Browser dashboard → server | Whoever holds the token, **or** a session cookie minted from it. |
 
 The GUI is a client, not a server: it listens on nothing, so it adds no network
-surface. That is deliberate — every action it takes is checked, audited and
-scope-gated by the same code path the CLI uses. A compromise of the GUI
-workstation gets an attacker exactly the access the CLI gives: whatever the
-roster and scope allow, logged in the audit trail under the operator's handle.
+surface. The dashboard rides the C2's own port and endpoints. That is
+deliberate — every action either one takes is checked, audited and
+scope-gated by the same code path the CLI uses. A compromise of the operator
+workstation gets an attacker exactly what the CLI gives: whatever the roster and
+scope allow, logged in the audit trail under the operator's handle.
+
+### Dashboard sessions
+
+A browser cannot set an `Authorization` header, so the dashboard signs in with a
+signed cookie. What that buys and costs an attacker:
+
+* The cookie contains a **digest** of the token, not the token. Flask signs
+  cookies but does not encrypt them, so storing the raw value would have leaked
+  the secret to anything that could read the cookie (proxy log, XSS, disk).
+* The cookie is `HttpOnly` and `SameSite=Strict`, so it is not readable from
+  JavaScript and is not attached to cross-site requests.
+* Writes from a session must carry that session's CSRF token. A
+  credential-guessing or cross-site form POST cannot guess it. Bearer-token
+  callers are exempt, as a cross-site form cannot set a header.
+* Failed logins are throttled per source address.
+* The session expires after 1 hour of idle time.
+
+The remaining risk is the classic one: **anyone who copies the cookie has the
+session until it expires.** That is a reason to serve the dashboard over TLS —
+which is also the reason `SESSION_COOKIE_SECURE` is set when it is — and to run
+`C2_SECRET_KEY` from a file rather than the environment.
 
 The token is the root of trust and the engagement scope is the root of
 authorization. One defines *who may operate the tool*; the other defines
@@ -116,11 +139,20 @@ instance rather than your primary one.
       is convenient; prefer a WSGI server (gunicorn/uwsgi) plus TLS for anything
       that lives longer than an exercise.
 - [ ] Logs handled as sensitive: they contain bot ids and addresses.
+- [ ] `C2_SECRET_KEY` set (from a file, `0600`) if the dashboard is in use, and
+      the dashboard served over TLS. Without TLS the session cookie — and the
+      token typed into the login form — cross the network in clear text.
 
 ## 7. Known limitations / not protected
 
 - **Bearer-token replay.** The token travels in every request. With no TLS it
   is visible on the wire; it is compared in constant time.
+- **Session-cookie theft.** Stealing the dashboard cookie grants the session
+  until it expires. It is `HttpOnly` and `SameSite=Strict`, holds a digest
+  rather than the token, and expires after an hour idle — but it is still a
+  bearer credential, which is why TLS matters.
+- **Plain-HTTP login.** The login form posts the token as a form field. Over
+  plain HTTP that is on the wire like anything else.
 - **No per-agent credentials.** Every agent knows the same secret, so a
   compromised agent can impersonate the C2 to other agents, and one leaked
   token yields the whole fleet.

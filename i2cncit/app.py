@@ -7,6 +7,7 @@ import os
 import ssl
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from flask import Flask, jsonify, request
@@ -27,6 +28,7 @@ from .validation import (
     split_host_port,
     validate_addr,
 )
+from .webui import bp as webui_bp
 
 LOG = logging.getLogger("i2cncit.pcnc")
 
@@ -98,6 +100,7 @@ def create_app(
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = settings.body_max_bytes
     app.extensions["pcnc"] = services
+    configure_sessions(app, settings)
 
     # -- plumbing --------------------------------------------------------
 
@@ -107,7 +110,19 @@ def create_app(
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Cache-Control", "no-store")
-        response.headers.setdefault("Content-Security-Policy", "default-src 'none'")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        # The dashboard needs its own same-origin assets, so it cannot inherit
+        # the API's "nothing at all" policy.
+        if request.path.startswith("/ui/"):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; script-src 'self'; style-src 'self'; "
+                "connect-src 'self'; form-action 'self'; base-uri 'none'; "
+                "frame-ancestors 'none'"
+            )
+        else:
+            response.headers.setdefault(
+                "Content-Security-Policy", "default-src 'none'"
+            )
         return response
 
     @app.errorhandler(HTTPException)
@@ -391,7 +406,46 @@ def create_app(
     def queue():
         return jsonify(services.commands.queued(BROADCAST_KEY))
 
+    app.register_blueprint(webui_bp)
+
     return app, services
+
+
+def configure_sessions(app: Flask, settings: Settings) -> None:
+    """Session-cookie hardening for the dashboard.
+
+    ``SECRET_KEY`` signs the session cookie, so it must come from
+    ``C2_SECRET_KEY`` in any deployment that matters; without one a per-process
+    secret is generated and sessions silently die on restart, which is safe but
+    inconvenient. Flask signs cookies but does not encrypt them, which is why
+    the session stores a digest of the token rather than the token itself.
+    """
+    configured = os.environ.get("C2_SECRET_KEY", "").strip()
+    if not configured:
+        key_file = os.environ.get("C2_SECRET_KEY_FILE", "").strip()
+        if key_file:
+            try:
+                configured = Path(key_file).read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                LOG.error("Could not read C2_SECRET_KEY_FILE: %s", exc)
+    if configured:
+        app.secret_key = configured.encode("utf-8")
+    else:
+        app.secret_key = os.urandom(32)
+        LOG.warning(
+            "C2_SECRET_KEY is not set: dashboard sessions will not survive a "
+            "restart. Set it for any deployment that matters."
+        )
+
+    app.config.update(
+        SESSION_COOKIE_NAME="i2cncit_ui",
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Strict",
+        # Only mark the cookie Secure over TLS; on plain HTTP it would never
+        # be sent and the dashboard would be unusable.
+        SESSION_COOKIE_SECURE=settings.tls_enabled,
+        PERMANENT_SESSION_LIFETIME=auth_mod.SESSION_IDLE_TTL,
+    )
 
 
 # --------------------------------------------------------------------------

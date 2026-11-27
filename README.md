@@ -18,7 +18,7 @@
 | `cli.py` | Operator CLI launcher (`python3 cli.py <command>`) |
 | `gui.py` | Local operator GUI launcher (`python3 gui.py`) |
 | `examplebotforvictim.py` | Reference agent |
-| `tests/` | 139 unit tests |
+| `tests/` | 161 unit tests |
 
 Every C2 server can **share its bot roster with other C2 servers** by
 publishing a `.txt` file through I2P's `i2psnark` and handing out the magnet
@@ -40,7 +40,9 @@ i2cncit/
 ├── botcomms.py    authenticated, retrying bot calls
 ├── i2p.py         I2P router console integration
 ├── app.py         Flask application factory and start-up
-├── api.py         shared HTTP client used by both the CLI and the GUI
+├── api.py         shared HTTP client used by the CLI and the GUI
+├── auth.py        bearer-token and dashboard-session authentication
+├── webui.py       browser dashboard
 ├── cli.py         operator CLI
 └── gui.py         local operator GUI
 ```
@@ -69,10 +71,11 @@ export C2_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
 export C2_ALLOW_PRIVATE_TARGETS=1        # if your bots live on RFC1918 ranges
 python3 pcnc.py                          # http://127.0.0.1:8080
 
-# 4. drive it — CLI at a prompt, GUI on the workstation
+# 4. drive it — CLI at a prompt, GUI or dashboard on the workstation
 C2_TOKEN="$C2_TOKEN" python3 cli.py --target 10.0.0.5 status
 C2_TOKEN="$C2_TOKEN" python3 gui.py --target 10.0.0.5             # operator mode
 C2_TOKEN="$C2_TOKEN" python3 gui.py --target 10.0.0.5 --readonly  # view-only
+# then, from the same box: http://127.0.0.1:8080/ui/  (sign in with the token)
 ```
 
 The generated token is the shared secret between the server, the CLI and every
@@ -254,6 +257,58 @@ How it handles the governance rules:
 in the CLI. With no display the GUI exits with a readable message rather than a
 traceback, and `cli.py` remains the scripted path.
 
+## Browser dashboard
+
+`http://<C2_HOST>:<C2_PORT>/ui/` serves a dashboard from the **same process and
+port** as the API — it is a set of routes on the running server, not a second
+listener you have to firewall.
+
+```bash
+# already running from c2 above:
+C2_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export C2_SECRET_KEY && exec python3 pcnc.py
+# then open http://127.0.0.1:8080/ui/ and sign in with C2_TOKEN
+```
+
+Sign-in exchanges `C2_TOKEN` for a signed session cookie, because a browser
+cannot set request headers on its own. It is the *same* token and the *same*
+endpoints: the dashboard calls `/bots`, `/sendcmd`, `/broadcast` and the rest, so
+scope enforcement, rate limiting and the audit trail are unchanged, and there is
+no second command path to keep in sync.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /ui/` | the dashboard |
+| `GET /ui/login`, `POST /ui/login` | sign in with the token |
+| `GET /ui/logout` | end the session |
+| `GET /ui/app.css`, `GET /ui/app.js` | its assets |
+
+Session details:
+
+* The cookie holds a **digest** of the token, not the token: Flask signs
+  cookies but does not encrypt them, and the token must not be readable from
+  one.
+* `HttpOnly`, `SameSite=Strict`, and `Secure` when TLS is on.
+* Idle expiry after 1 hour (`SESSION_IDLE_TTL` in `auth.py`).
+* **Writes from a session require a CSRF token** (`X-CSRF-Token`, embedded in
+  the page), since a browser attaches cookies automatically. Bearer-token
+  callers — the CLI, the GUI, the agents — are unaffected, because a
+  cross-site form cannot set a header.
+* Failed logins are throttled per client address.
+
+`C2_SECRET_KEY` is required for anything that matters: it signs the session
+cookie. Without it a per-process secret is generated, which is safe but means
+sessions die on restart. Use `C2_SECRET_KEY_FILE` to read it from a file.
+
+### Pick one front end
+
+| | `cli.py` | `gui.py` | browser dashboard |
+|---|---|---|---|
+| Needs a display | no | yes | no (any browser, also remote) |
+| Opens a port | no | no | no (rides the C2's own port) |
+| Scriptable | yes | no | no |
+| Audit trail | yes | yes | yes |
+
 ---
 
 ## Configuration
@@ -269,6 +324,8 @@ Anything with a default is optional.
 | `C2_TOKEN` | unset | Shared secret. **Required for any remote use.** |
 | `C2_TOKEN_FILE` | unset | Read the token from a file instead. |
 | `C2_OPERATOR` | `unknown` | Name recorded in the audit trail. |
+| `C2_SECRET_KEY` | unset | Signs the dashboard session cookie. Required in practice. |
+| `C2_SECRET_KEY_FILE` | unset | Read the secret from a file instead. |
 | `C2_ALLOW_INSECURE` | off | Bind publicly without a token (never in prod). |
 | `C2_TLS_CERT`, `C2_TLS_KEY` | unset | Serve HTTPS. Use in addition to `C2_TOKEN`. |
 | `C2_SCOPE_FILE` | `./scope.json` | Engagement scope file. |
@@ -384,7 +441,7 @@ Two hot paths got measurably cheaper, and neither changes who gets contacted:
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 139 tests, no sockets needed
+python3 -m unittest discover -s tests -v     # 161 tests, no sockets needed
 ruff check .                                 # lint
 ```
 
@@ -392,7 +449,8 @@ The suite covers settings validation, identifier/command/address policy, the
 outbound-URL policy including `.i2p` routing, roster and command store caching,
 scope enforcement (fail-closed, malformed files, CIDR/IPv6, I2P names), the
 audit trail, auth on every endpoint, rate limiting, retry behaviour, the bot
-client's policy gating, and the GUI's view model and controller.
+client's policy gating, the GUI's view model and controller, and the
+dashboard's login, session, CSRF and scope paths.
 
 ---
 

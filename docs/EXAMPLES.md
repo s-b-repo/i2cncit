@@ -259,3 +259,58 @@ What you should see, and what it should refuse to do:
 Read-only mode disables Send / Queue for ALL / Push / Clear outright and
 explains why, so the window can be left on a screen without being a way to run
 commands by accident. `--refresh` sets the poll interval in seconds.
+
+---
+
+## 13. The browser dashboard
+
+No second port to open: the dashboard is served by `pcnc.py` at `/ui/`.
+
+```bash
+# restart the server with a signing secret, then open
+#   http://127.0.0.1:8080/ui/
+export C2_SECRET_KEY="$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')"
+export C2_TOKEN="$C2_TOKEN"
+python3 pcnc.py
+```
+
+The flow a browser follows, as curl:
+
+```bash
+# 1. the page redirects to the login form
+curl -si $API/ui/ | head -3                # 302 -> /ui/login
+
+# 2. sign in, keep the cookie
+curl -si -c jar.txt -d "token=$C2_TOKEN" $API/ui/login | head -3
+
+# 3. the API now answers for that session — same endpoints as the CLI
+curl -s -b jar.txt $API/bots | jq
+
+# 4. a write needs the session's CSRF token, since a browser attaches the
+#    cookie automatically
+curl -s -b jar.txt -H "X-CSRF-Token: $(grep -o 'csrf-token" content=.*' \
+     <(curl -s -b jar.txt $API/ui/) | cut -d'"' -f4)" \
+     -H 'Content-Type: application/json' -d '{"botid":"lab-pc_0a1b2c3d4e","cmd":"whoami"}' \
+     -X POST $API/sendcmd | jq
+
+# 5. bearer-token callers (CLI, GUI, agents) never need the CSRF token
+curl -s -H "Authorization: Bearer $C2_TOKEN" -H 'Content-Type: application/json' \
+     -d '{"botid":"lab-pc_0a1b2c3d4e","cmd":"whoami"}' -X POST $API/sendcmd | jq
+
+# 6. sign out
+curl -s -b jar.txt $API/ui/logout -o /dev/null -w '%{http_code}\n'
+```
+
+What the dashboard enforces, by inheriting the API rather than reimplementing
+it:
+
+| You see | Because |
+| --- | --- |
+| Nothing — redirected to sign-in | no valid session cookie or bearer token |
+| A bot row marked `out of scope` | the server refused it; the UI shows it rather than hiding it |
+| A red banner | the scope file is missing, empty or expired |
+| A denials row in red, in Audit | `GET /audit` |
+| A confirm dialog before a fleet action | it names the engagement and roster size |
+
+`C2_SECRET_KEY` is what signs the cookie; without one, sessions do not survive
+a restart (and the server logs a warning on every start).
