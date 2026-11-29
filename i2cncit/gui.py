@@ -24,6 +24,7 @@ testable with no X/Wayland session.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import os
 import queue
@@ -134,13 +135,42 @@ def _scope_targets(scope: dict[str, Any]) -> set[str]:
     return {str(t).lower() for t in scope.get("targets", [])}
 
 
+def _scope_networks(scope: dict[str, Any]) -> list[Any]:
+    """The authorised CIDRs as real network objects, unparseable ones skipped."""
+    nets: list[Any] = []
+    for item in scope.get("ranges", []):
+        try:
+            nets.append(ipaddress.ip_network(str(item), strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _in_scope(host: str, targets: set[str], nets: list[Any]) -> bool:
+    """Is one roster host authorised — named target or inside a range?
+
+    Ranges matter as much as targets: a bot at 10.0.0.9 inside 10.0.0.0/24 is
+    allowed by the server, and marking it "out of scope" in the GUI (because it
+    is not a named target) was a display bug that also blocked acting on it.
+    """
+    if host in targets:
+        return True
+    try:
+        addr = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return any(addr in net for net in nets)
+
+
 def bot_rows(roster: list[str], scope: dict[str, Any]) -> list[dict[str, Any]]:
     """Roster entries annotated for display.
 
-    ``scope`` supplies the target set, so a row can be marked out of scope
-    before that host is ever dialled. The GUI shows it and refuses to act on it.
+    ``scope`` supplies the target set and the ranges, so a row can be marked
+    out of scope before that host is ever dialled. The GUI shows it and refuses
+    to act on it.
     """
-    in_scope = _scope_targets(scope)
+    targets = _scope_targets(scope)
+    networks = _scope_networks(scope)
     rows: list[dict[str, Any]] = []
     for entry in roster:
         host = entry.split(":", 1)[0].lower()
@@ -148,7 +178,8 @@ def bot_rows(roster: list[str], scope: dict[str, Any]) -> list[dict[str, Any]]:
             {
                 "entry": entry,
                 "host": host,
-                "allowed": entry.lower() in in_scope or host in in_scope,
+                "allowed": entry.lower() in targets
+                or _in_scope(host, targets, networks),
                 "is_i2p": host.endswith((".i2p", ".b32.i2p")),
                 "alive": None,
                 "state": "idle",

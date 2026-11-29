@@ -99,10 +99,15 @@ class BotRowsTests(unittest.TestCase):
         by_entry = {row["entry"]: row for row in rows}
         self.assertTrue(by_entry["10.0.0.5"]["allowed"])
         self.assertTrue(by_entry["lab-pc_0a1b2c3d4e"]["allowed"])
-        # A CIDR range that is not in the named targets is not assumed to be in
-        # scope by the GUI: the server decides that at dial time, and the row is
-        # shown as blocked so the operator sees it.
-        self.assertFalse(by_entry["10.0.0.9"]["allowed"])
+        # A host inside an authorised range is in scope: the server allows it
+        # (scope.decide checks networks, not just targets), so the GUI marking
+        # it "blocked" contradicted the server and stopped the operator from
+        # acting on a bot they were cleared to command.
+        self.assertTrue(by_entry["10.0.0.9"]["allowed"])
+        # Outside every range and not a named target: still blocked.
+        self.assertFalse(
+            bot_rows(["8.8.8.8"], {"targets": [], "ranges": ["10.0.0.0/24"]})[0]["allowed"]
+        )
 
     def test_i2p_entries_are_flagged(self) -> None:
         rows = bot_rows(["gw.b32.i2p"], {"targets": ["gw.b32.i2p"]})

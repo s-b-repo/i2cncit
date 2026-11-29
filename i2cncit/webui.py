@@ -87,6 +87,7 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="meta">
     <span id="server"></span>
     <span id="engagement"></span>
+    <span id="magnet-line" class="muted"></span>
     <span id="token-source" class="muted"></span>
     <a href="{logout}">Sign out</a>
   </div>
@@ -100,6 +101,7 @@ DASHBOARD_HTML = """<!doctype html>
   <button data-tab="queue">Queue</button>
   <button data-tab="scope">Scope</button>
   <button data-tab="audit">Audit</button>
+  <button data-tab="i2p">I2P + Forum</button>
   <label class="auto"><input type="checkbox" id="autorefresh" checked> auto
     <span id="countdown" class="muted"></span></label>
 </nav>
@@ -152,6 +154,23 @@ DASHBOARD_HTML = """<!doctype html>
         <th>Scope</th><th>Result</th></tr></thead>
       <tbody id="audit-body"></tbody>
     </table>
+  </section>
+
+  <section id="tab-i2p" class="tab">
+    <div class="toolbar">
+      <button class="primary" id="forum-sync">Sync now</button>
+      <span class="muted">pulls boards from peers you added; verify happens before any write</span>
+    </div>
+    <pre id="i2p-body" class="i2p-status"></pre>
+    <div class="form">
+      <label for="forum-board">Board</label>
+      <input type="text" id="forum-board" spellcheck="false" autocomplete="off"
+             placeholder="findings">
+      <label for="forum-body">Post</label>
+      <textarea id="forum-body" rows="3" maxlength="4096"
+                placeholder="One finding, one board…"></textarea>
+      <div class="actions"><button id="forum-post">Publish</button></div>
+    </div>
   </section>
 </main>
 
@@ -236,6 +255,17 @@ pre { background: var(--panel); border: 1px solid var(--line);
 
 footer { padding: 10px 20px; border-top: 1px solid var(--line); }
 
+.i2p-status {
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 12px 14px; white-space: pre-wrap;
+  font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.form textarea {
+  width: 100%; background: var(--bg); color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px;
+  font: inherit; resize: vertical;
+}
+
 .login body, body.login {
   display: grid; place-items: center; min-height: 100vh;
 }
@@ -298,10 +328,40 @@ function show(tab) {
 document.querySelectorAll('.tabs button').forEach(
   (b) => b.addEventListener('click', () => show(b.dataset.tab)));
 
+function ipv4ToInt(ip) {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const part of parts) {
+    if (!/^\\d{1,3}$/.test(part)) return null;
+    const value = Number(part);
+    if (value > 255) return null;
+    n = (n * 256) + value;
+  }
+  return n >>> 0;
+}
+
+function inCidr(host, cidr) {
+  const [net, bitsRaw] = cidr.split('/');
+  const bits = bitsRaw === undefined ? 32 : Number(bitsRaw);
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  const a = ipv4ToInt(host), b = ipv4ToInt(net);
+  if (a === null || b === null) return false;
+  if (bits === 0) return true;
+  const mask = bits === 32 ? 0xffffffff : ((-1 << (32 - bits)) >>> 0);
+  return ((a & mask) >>> 0) === ((b & mask) >>> 0);
+}
+
 function inScope(entry) {
+  // Ranges count too: a bot inside an authorised CIDR is in scope even though
+  // it is not a named target. Matching only targets marked every range-covered
+  // bot "out of scope" in the UI while the server allowed it.
   const targets = (scope.targets || []).map((t) => t.toLowerCase());
-  const host = entry.split(':')[0].toLowerCase();
-  return targets.includes(entry.toLowerCase()) || targets.includes(host);
+  const ranges = (scope.ranges || []).map((r) => r.toLowerCase());
+  const host = entry.split(':')[0].replace(/^\[|\]$/g, '').toLowerCase();
+  if (targets.includes(entry.toLowerCase()) || targets.includes(host)) return true;
+  if (ipv4ToInt(host) !== null) return ranges.some((r) => inCidr(host, r));
+  return false;  // IPv6: the server's verdict stands; not matched here
 }
 
 function renderRoster() {
@@ -381,27 +441,70 @@ function renderAudit(records) {
 }
 
 async function refresh() {
-  const [status, bots, scopeData, queue, audit] = await Promise.all([
+  // allSettled + per-section guards: one failing endpoint (rate limit, audit
+  // read error, an i2p hiccup) used to abort the whole render *and* kill the
+  // auto-refresh forever, because the rejection was unhandled. Each panel now
+  // renders from whatever answered, and the failure is shown, not silent.
+  let firstError = '';
+  const settled = await Promise.allSettled([
     api('GET', '/check'), api('GET', '/bots'), api('GET', '/scope'),
     api('GET', '/queue'), api('GET', '/audit?limit=100'),
-  ]);
-  if (!status) return;
+    api('GET', '/forum/boards'), api('GET', '/forum/peers'),
+    api('GET', '/forum/follows'),
+  ]).catch((e) => { firstError = e.message; return []; });
+  if (!settled.length) { status('refresh failed: ' + firstError); return; }
+  const value = (i) => (settled[i] && settled[i].status === 'fulfilled') ? settled[i].value : null;
+  for (const s of settled) {
+    if (s.status === 'rejected' && !firstError) firstError = s.reason && s.reason.message || 'request failed';
+  }
+  const serverStatus = value(0);
+  if (!serverStatus) { status('server unreachable: ' + firstError); return; }
 
-  $('server').textContent = status.i2p_ok ? 'i2p ok' : 'i2p down';
-  $('server').className = status.i2p_ok ? 'state-alive' : 'state-down';
-  $('engagement').textContent = 'engagement: ' + (status.engagement || 'none');
-  $('token-source').textContent = 'token: ' + (status.token_source || 'session');
+  $('server').textContent = serverStatus.i2p_ok ? 'i2p ok' : 'i2p down';
+  $('server').className = serverStatus.i2p_ok ? 'state-alive' : 'state-down';
+  $('engagement').textContent = 'engagement: ' + (serverStatus.engagement || 'none');
+  $('token-source').textContent = 'token: ' + (serverStatus.token_source || 'session');
+  // The header used to say only "i2p ok/down"; the sharing surface (magnets
+  // configured, peers, last sync outcome) was invisible from the dashboard.
+  $('magnet-line').textContent = serverStatus.magnet_file_found
+    ? 'magnets: ' + (serverStatus.magnet_links || 0)
+    : 'magnets: no file';
 
-  scope = scopeData;
-  renderScope(scopeData);
-  roster = (bots || []).map((entry) => ({
+  scope = scopeData || {targets: [], ranges: []};
+  renderScope(scopeData || {});
+  roster = ((bots) || []).map((entry) => ({
     entry, allowed: inScope(entry),
     i2p: entry.toLowerCase().endsWith('.i2p') || entry.toLowerCase().endsWith('.b32.i2p'),
   }));
   renderRoster();
-  renderQueue(queue);
-  renderAudit(audit.records || []);
-  status('refreshed');
+  renderQueue(queue || {});
+  renderAudit((audit && audit.records) || []);
+  renderI2p(serverStatus, value(5), value(6), value(7));
+  status(firstError ? 'refreshed (some panels failed: ' + firstError + ')' : 'refreshed');
+}
+
+function renderI2p(status, boards, peers, follows) {
+  const lines = [];
+  lines.push('router: ' + (serverStatus.i2p_reachable ? 'reachable' : 'unreachable') +
+             ' / ' + (serverStatus.i2p_ok ? 'ready' : 'not ready'));
+  lines.push('magnet file: ' + (serverStatus.magnet_file_found ? 'found' : 'missing') +
+             ', links: ' + (serverStatus.magnet_links || 0));
+  lines.push('shared_bots: ' + (serverStatus.shared_bots_folder ? 'present' : 'missing'));
+  if (boards) lines.push('boards hosted: ' + (boards.boards || []).join(', '));
+  if (peers) lines.push('peers: ' + (peers.peers || []).length +
+                        ' (auto-sync: ' + (peers.peers || []).filter((p) => p.auto_sync).length + ')');
+  if (follows) lines.push('followed identities: ' + (follows.follows || []).length);
+  $('i2p-body').textContent = lines.join('\n');
+}
+
+async function i2pSync() {
+  try {
+    const data = await api('POST', '/forum/sync', {});
+    result('synced: ' + (data.accepted || 0) + ' accepted, ' +
+           (data.refused || 0) + ' refused' +
+           ((data.errors || []).length ? '; ' + data.errors.length + ' error(s)' : ''), true);
+    refresh();
+  } catch (e) { result(e.message, false); }
 }
 
 async function refreshHeartbeat() {
@@ -459,6 +562,15 @@ $('clear-broadcast').addEventListener('click', async () => {
   try { const data = await api('POST', '/clearcmd', {botid: '*'});
         result(data.cleared ? 'cleared' : 'nothing was queued', !!data.cleared);
   } catch (e) { result(e.message, false); }
+});
+$('forum-sync').addEventListener('click', i2pSync);
+$('forum-post').addEventListener('click', async () => {
+  const board = $('forum-board').value.trim(), body = $('forum-body').value.trim();
+  if (!board || !body) return result('a board and a body are required', false);
+  try { const data = await api('POST', '/forum/posts', {board, body});
+        result('posted to ' + (data.board || board), true);
+        $('forum-body').value = ''; }
+  catch (e) { result(e.message, false); }
 });
 
 let seconds = 0;
@@ -682,7 +794,10 @@ def login():
     store = _store()
     store = store if store and store.list_operators() else None
 
-    if request.method == "GET":
+    if request.method in ("GET", "HEAD"):
+        # HEAD must land here too: treating any non-GET method as a form POST
+        # answered probes and prefetch requests with a 401, because the empty
+        # form always "failed" authentication.
         if auth_mod.authed():
             return redirect(url_for("webui.dashboard"))
         return _login_page(store)

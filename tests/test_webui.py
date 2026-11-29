@@ -126,6 +126,13 @@ class SharedTokenLoginTests(WebUiBase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"Access token", response.data)
 
+    def test_head_on_the_login_page_is_not_a_failed_login(self) -> None:
+        # The route used to treat every non-GET method as a form POST, so a
+        # HEAD (probe, prefetch, link checker) answered 401 after "failing" an
+        # empty form, and the login attempt counter moved.
+        response = self.client.head("/ui/login")
+        self.assertEqual(response.status_code, 200)
+
     def test_wrong_token_is_rejected_without_a_session(self) -> None:
         response = self.client.post("/ui/login", data={"token": "nope"})
         self.assertEqual(response.status_code, 401)
