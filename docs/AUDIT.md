@@ -24,10 +24,11 @@ workstream items were closed separately -- see `ufonet/docs/AUDIT.md`).
 | — | SQLite file itself is not encrypted | Known boundary | Documented |
 | A10 | An expired engagement still authorised every target | High | Fixed |
 | A11 | A proof-of-work test flaked ~1 run in 16 | Low | Fixed (test) |
+| A12 | `C2_TOKEN` alone did not authenticate: no operator store meant every request was admin | **Critical** | Fixed |
 
 ## A1 — an account database with no shared token was an open C2
 
-`matches()` treated an empty shared token as "auth is off", and `resolve()`
+`matches()` treats an empty shared token as "auth is off", and `resolve()`
 consulted it first. So an operator who created accounts (as `docs/DEPLOY.md`
 instructs) but did not also set `C2_TOKEN` ran an unauthenticated control plane
 with a full account database behind it: every endpoint returned 200 to anyone.
@@ -177,3 +178,32 @@ Regression tests: `test_expired_engagement_authorises_nothing`,
 suite fails for a reason that has nothing to do with the code. The test now
 asks for strictly more work than the post itself proves
 (`difficulty_of(post) + 4`), which cannot flake.
+
+
+## A12 — the flat-token deployment ran with no authentication at all
+
+`resolve()` opened with `if not _OPERATOR_STORE: return admin`, so the moment
+there was no operator store every request was answered as admin. The comment
+above it said "With no shared token *and* no operator store", but the condition
+never looked at the token, and `shared_token_active()` (the helper that *does*
+encode the real rule) was never consulted on that path.
+
+Two ways to land there, both of them the documented set-up:
+
+* `docs/DEPLOY.md`'s flat-token deployment: `C2_TOKEN` set, `cli.py db init`
+  never run, `C2_DB_ENABLED` defaulting to true but the file absent.
+* The fallback the server takes when the operator database cannot be opened
+  (wrong `C2_MASTER_KEY` after a rotation, a corrupt file, `C2_DB_REQUIRED=0`):
+  it logs "Operator database unavailable ... continuing with the shared token
+  only", which is a sensible availability choice -- and then enforces nothing.
+  The start-up line "C2_TOKEN configured: control endpoints require
+  authentication" was printed in the same breath, so the log contradicted the
+  behaviour.
+
+Found by running `pcnc.py` with a mismatched master key: `GET /scope` answered
+200 with no credential, and 200 again with a *wrong* one. The early return is
+now gated on "no operator store **and** no shared token"; with nothing
+configured at all it stays open, exactly as documented and warned at start-up.
+
+Regression tests: `NoOperatorStoreTests` (wrong token, missing token, correct
+token, write endpoints, and nothing-configured-stays-open).

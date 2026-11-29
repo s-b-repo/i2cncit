@@ -211,7 +211,12 @@ def resolve() -> AuthContext:
 
     # 1. The configured shared token. With no shared token *and* no operator
     #    store, auth is simply off and everything is allowed through.
-    if not _OPERATOR_STORE:
+    if not _OPERATOR_STORE and not token:
+        # No operator accounts AND no shared token: nothing has been configured
+        # as a credential, so auth is off (documented, warned about at start-up).
+        # A configured token with no operator store is the flat-token
+        # deployment the docs recommend -- the check below is its only gate, so
+        # this early return must not swallow it.
         return AuthContext(method="shared_token", role="admin")
     if token and check_token(token):
         return AuthContext(method="shared_token", role="admin")

@@ -45,6 +45,7 @@ SCOPE = {
 def build(scope_required: bool = True, remote_addr: str = "10.0.0.9", **overrides):
     """Build an app rooted in its own directory."""
     base = ROOT / overrides.pop("_name", self_name())
+    token = overrides.pop("_token", TOKEN)
     base.mkdir(parents=True, exist_ok=True)
     (base / "shared_bots").mkdir(exist_ok=True)
     scope_file = base / "scope.json"
@@ -61,10 +62,11 @@ def build(scope_required: bool = True, remote_addr: str = "10.0.0.9", **override
         audit_file=base / "audit.log",
         scope_file=scope_file,
         db_file=base / "unit.db",
-        token=TOKEN,
+        token=token,
         operator="unit-test",
         scope_required=scope_required,
         auto_register_remote_addr=True,
+        **overrides,
     )
     app, services = create_app(settings, init_state=False)
     app.testing = True
@@ -128,6 +130,59 @@ class AuthTests(Base):
         response = self.client.get("/nope")
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.get_json(), {"error": "Not Found"})
+
+
+class NoOperatorStoreTests(unittest.TestCase):
+    """The flat-token deployment: a shared C2_TOKEN and no operator accounts.
+
+    This is the recommended set-up in docs/DEPLOY.md, and it is also the state
+    the server falls back to when the operator database cannot be opened (a
+    wrong master key, a corrupt file, C2_DB_REQUIRED=0). resolve() used to
+    return admin as soon as there was no store, without asking whether a shared
+    token had been configured -- so a C2 whose only credential was C2_TOKEN ran
+    with no authentication at all, and even logged that it required one.
+    """
+
+    def setUp(self) -> None:
+        self.app, self.services, self.base = build(db_enabled=False)
+        self.client = self.app.test_client()
+        self.client.environ_base["REMOTE_ADDR"] = "10.0.0.9"
+
+    def tearDown(self) -> None:
+        self.services.close()
+
+    def test_without_the_token_the_control_plane_is_closed(self) -> None:
+        response = self.client.get("/scope")
+        self.assertEqual(response.status_code, 401)
+
+    def test_a_wrong_token_does_not_open_it_either(self) -> None:
+        response = self.client.get(
+            "/scope", headers={"Authorization": "Bearer nope"}
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_the_configured_token_does(self) -> None:
+        self.assertEqual(
+            self.client.get("/scope", headers={"X-Auth-Token": TOKEN}).status_code,
+            200,
+        )
+
+    def test_write_endpoints_are_gated_too(self) -> None:
+        for method, path in (("post", "/sendcmd"), ("post", "/broadcast")):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(
+                    self.client.open(path, method=method, json={}).status_code, 401
+                )
+
+    def test_no_token_and_no_store_stays_open_documented(self) -> None:
+        """With *nothing* configured, auth is off -- and that is on purpose."""
+        app, services, _base = build(db_enabled=False, _token="")
+        client = app.test_client()
+        client.environ_base["REMOTE_ADDR"] = "10.0.0.9"
+        try:
+            self.assertEqual(client.get("/scope").status_code, 200)
+        finally:
+            services.close()
 
 
 class ScopeGateTests(Base):
