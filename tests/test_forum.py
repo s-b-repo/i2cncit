@@ -229,7 +229,12 @@ class CoreCryptoTests(unittest.TestCase):
 
     def test_insufficient_work_is_refused(self) -> None:
         post = self.post().as_dict
-        ok, reason, _ = forum_mod.accept_post(post, difficulty=DIFFICULTY + 4)
+        # Ask for strictly MORE work than this post actually proves: the fixed
+        # 'DIFFICULTY + 4' was flaky, because find_nonce() stops at the first
+        # nonce reaching DIFFICULTY and a post can overshoot it by chance
+        # (P(>= 4 extra bits) ~ 1/16 per post).
+        actual = forum_mod.difficulty_of(post)
+        ok, reason, _ = forum_mod.accept_post(post, difficulty=actual + 4)
         self.assertFalse(ok)
         self.assertIn("proof of work", reason)
 

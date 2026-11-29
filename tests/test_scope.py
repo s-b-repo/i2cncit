@@ -78,6 +78,42 @@ class ScopeFileTests(unittest.TestCase):
         self.assertTrue(engagement.expired())
         self.assertIn("expired", instance.describe()["engagement"] or {})
 
+    def test_expired_engagement_authorises_nothing(self) -> None:
+        instance = scope(
+            {
+                "engagement": {"id": "PT-1", "expires": "2020-01-01"},
+                "targets": ["10.0.0.5"],
+                "ranges": ["10.0.0.0/24"],
+            }
+        )
+        self.assertTrue(instance.loaded())
+        self.assertFalse(instance.is_allowed("10.0.0.5"))
+        self.assertFalse(instance.is_allowed("10.0.0.9"))
+        decision = instance.decide("10.0.0.5")
+        self.assertTrue(decision.denied)
+        self.assertIn("expired", decision.reason)
+
+    def test_engagement_still_valid_keeps_working(self) -> None:
+        instance = scope(
+            {
+                "engagement": {"id": "PT-1", "expires": "2999-01-01"},
+                "targets": ["10.0.0.5"],
+                "ranges": [],
+            }
+        )
+        self.assertTrue(instance.is_allowed("10.0.0.5"))
+
+    def test_engagement_without_expiry_keeps_working(self) -> None:
+        instance = scope(
+            {
+                "engagement": {"id": "PT-1"},
+                "targets": ["10.0.0.5"],
+                "ranges": [],
+            }
+        )
+        self.assertIsNone(instance.engagement().expires)
+        self.assertTrue(instance.is_allowed("10.0.0.5"))
+
     def test_describe_lists_targets_and_ranges(self) -> None:
         instance = scope({"targets": ["10.0.0.5"], "ranges": ["10.0.0.0/24"]})
         described = instance.describe()

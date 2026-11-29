@@ -246,6 +246,17 @@ class EngagementScope:
                 return ScopeDecision(True, "scope not enforced")
             return ScopeDecision(False, self._error or "scope not loaded")
 
+        # An engagement that ran out is no authorisation at all: the expiry used
+        # to be reported by describe()/the dashboard but never enforced here, so
+        # a scope file with a past 'expires' date kept unlocking every target.
+        engagement = self.engagement()
+        if engagement is not None and engagement.expired():
+            return ScopeDecision(
+                False,
+                "engagement %s expired on %s"
+                % (engagement.id, engagement.expires.isoformat()),
+            )
+
         if is_i2p_host(cleaned):
             # I2P names are matched exactly: they cannot be CIDR-checked.
             return ScopeDecision(

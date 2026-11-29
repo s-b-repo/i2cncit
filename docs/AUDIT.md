@@ -3,7 +3,8 @@
 Findings from reviewing this codebase, what was done about each, and what
 remains open. Written so the next person does not re-find the same things.
 
-Latest review: after the operator/token/2FA and federated-board work.
+Latest review: 2026-11-29 (full-tree bug audit; the three remaining UFONet
+workstream items were closed separately -- see `ufonet/docs/AUDIT.md`).
 
 ## Summary
 
@@ -21,6 +22,8 @@ Latest review: after the operator/token/2FA and federated-board work.
 | — | CLI has no admin subcommands (`operator`, `token`, `db`, `forum`) | **Open** | Not done |
 | — | No CLI/Tk/dashboard parity for forum or admin commands | Open | Not done |
 | — | SQLite file itself is not encrypted | Known boundary | Documented |
+| A10 | An expired engagement still authorised every target | High | Fixed |
+| A11 | A proof-of-work test flaked ~1 run in 16 | Low | Fixed (test) |
 
 ## A1 — an account database with no shared token was an open C2
 
@@ -147,3 +150,30 @@ encryption is doing real work in the Docker deployment; see `SECURITY.md`.
 * Session revocation on logout, and revoking other sessions on password change.
 * The scope gate on registration, heartbeat, broadcast and per-bot commands.
 * Rate limiting on the command, poll and login paths, all with bounded memory.
+
+## A10 — the engagement's expiry date was displayed but never enforced
+
+`README.md` says "`engagement.expires` is honoured" and the dashboard warns
+loudly when it passes, but the warning was the whole of it: `EngagementScope`
+computed `expired()` and `decide()` never called it. A scope file with a past
+`expires` kept unlocking every target in it, which is exactly how a rushed
+engagement runs a week past its authorisation window.
+
+`decide()` now denies with `"engagement <id> expired on <date>"` once the
+engagement block is past its date. A scope file with no `engagement` block, or
+one whose `expires` is absent/unparseable, is unaffected -- those have no stated
+end date, and refusing them would take away the documented behaviour.
+
+Regression tests: `test_expired_engagement_authorises_nothing`,
+`test_engagement_still_valid_keeps_working`,
+`test_engagement_without_expiry_keeps_working`.
+
+## A11 — a proof-of-work test flaked about one run in sixteen
+
+`test_insufficient_work_is_refused` asserted that a post is refused at
+`DIFFICULTY + 4`. `find_nonce()` stops at the first nonce reaching
+`DIFFICULTY`, so the post it hands back can overshoot it by chance
+(P(>= 4 extra bits) = 2^-4), and when it does the assertion inverts and the
+suite fails for a reason that has nothing to do with the code. The test now
+asks for strictly more work than the post itself proves
+(`difficulty_of(post) + 4`), which cannot flake.
