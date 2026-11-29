@@ -23,6 +23,7 @@ CLI, GUI and agent deployments keep running untouched.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import secrets
 from datetime import datetime, timedelta
@@ -81,6 +82,18 @@ def generate_api_token() -> tuple[str, str, str]:
     """
     token = secrets.token_urlsafe(TOKEN_BYTES)
     return token, token[:8], _hasher.hash(token)
+
+
+def token_lookup_key(token: str) -> str:
+    """The deterministic find key for a token.
+
+    A salted argon2 digest cannot be looked up, so before this every request
+    carrying any token paid one argon2 verify per stored row (measured: ~70 ms
+    each, ~750 ms for a wrong token with ten tokens on the roster). This sha256
+    digest is a *lookup index*, not a credential: the stored argon2 digest is
+    still what authorises, and the sha256 column alone cannot be replayed.
+    """
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def _token_matches(digest: str, token: str) -> bool:
@@ -352,13 +365,17 @@ class OperatorStore:
         if not verify_password(password, operator.password_hash):
             self._register_failure(operator)
             return False, "bad_password", None
-        self.touch_login(operator.id)
         if operator.two_factor_required:
             if not totp_code:
                 return True, "need_totp", operator
             if not self.verify_totp(operator, totp_code, for_time=for_time):
                 self._register_failure(operator)
                 return False, "bad_totp", None
+        # Stamped only once the password *and* the second factor have passed:
+        # a failed TOTP attempt used to reset failed_attempts and write
+        # last_login_at, so `operator list` showed a "login" that never
+        # completed.
+        self.touch_login(operator.id)
         return True, "ok", operator
 
     # -- API tokens ------------------------------------------------------
@@ -384,12 +401,14 @@ class OperatorStore:
         try:
             with self.db.transaction() as conn:
                 cursor = conn.execute(
-                    "INSERT INTO api_tokens (operator_id, name, token_hash, prefix, "
-                    "role, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO api_tokens (operator_id, name, token_hash, "
+                    "token_lookup, prefix, role, created_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         operator_id,
                         name,
                         digest,
+                        token_lookup_key(token),
                         prefix,
                         role,
                         dbmod.iso(dbmod.utcnow()),
@@ -411,7 +430,18 @@ class OperatorStore:
         """
         if not token:
             return None
-        rows = self.db.query_all("SELECT * FROM api_tokens WHERE revoked_at IS NULL")
+        lookup = token_lookup_key(token)
+        rows = self.db.query_all(
+            "SELECT * FROM api_tokens WHERE token_lookup = ?", (lookup,)
+        )
+        if not rows:
+            # Legacy rows (issued before the lookup column existed) have no
+            # deterministic key, so they fall back to the verify-everything
+            # scan. New tokens take the index path below.
+            rows = self.db.query_all(
+                "SELECT * FROM api_tokens WHERE token_lookup IS NULL "
+                "AND revoked_at IS NULL"
+            )
         for row in rows:
             candidate = dbmod.row_to_token(row)
             if not candidate.active:

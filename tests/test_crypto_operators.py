@@ -11,13 +11,16 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
 from i2cncit.crypto import (
+    DEK_BYTES,
     CryptoError,
     KeyManager,
+    derive_kek,
     generate_master_key,
     master_key_from_env,
     reencrypt_all,
@@ -25,7 +28,11 @@ from i2cncit.crypto import (
     unseal,
 )
 from i2cncit.db import Database
-from i2cncit.operators import OperatorError, OperatorStore
+from i2cncit.operators import (
+    OperatorError,
+    OperatorStore,
+    token_lookup_key,
+)
 
 _TMP = tempfile.TemporaryDirectory(prefix="i2cncit-crypto-")
 BASE = Path(_TMP.name)
@@ -129,6 +136,29 @@ class KeyManagerTests(Environment):
         self.set(C2_MASTER_KEY=generate_master_key())
         with self.assertRaises(CryptoError):
             KeyManager(self._reopen("wrongkey").keyring())
+
+    def test_passphrase_mode_derives_a_raw_key(self) -> None:
+        # hash_secret (not _raw) returns the encoded PHC string, ~97 bytes of
+        # ASCII, which AESGCM rejects outright: this is what made passphrase
+        # mode fail at start-up with "key must be 128, 192, or 256 bits".
+        self.set(C2_MASTER_PASSPHRASE="correct horse battery staple")
+        key = derive_kek("correct horse battery staple", b"0123456789abcdef")
+        self.assertEqual(len(key), DEK_BYTES)
+
+    def test_passphrase_mode_survives_a_restart(self) -> None:
+        # First run derives from one salt and persists it; every later start
+        # must derive from that same stored salt. Two independent salts made
+        # every restart fail to unwrap the DEK.
+        self.set(C2_MASTER_PASSPHRASE="correct horse battery staple")
+        manager = KeyManager(self._db("passphrase").keyring())
+        sealed = manager.seal("secret")
+        stored_salt = self._reopen("passphrase").keyring().read().kek_salt
+        self.assertEqual(
+            derive_kek("correct horse battery staple", stored_salt),
+            derive_kek("correct horse battery staple", stored_salt),
+        )
+        again = KeyManager(self._reopen("passphrase").keyring())
+        self.assertEqual(again.unseal(sealed), "secret")
 
     def test_rotating_the_master_key_re_wraps_without_touching_data(self) -> None:
         self.set(C2_MASTER_KEY=generate_master_key())
@@ -421,6 +451,41 @@ class ApiTokenTests(OperatorStoreTests):
 
     def test_an_unknown_token_is_refused(self) -> None:
         self.assertIsNone(self.store.resolve_token("nonsense-token"))
+
+    def test_an_unknown_token_is_cheap_even_with_many_tokens(self) -> None:
+        # Every request carrying any token header used to argon2-verify every
+        # non-revoked row: ~70 ms each, ~750 ms for one wrong token with ten.
+        # The sha256 lookup index makes the unknown case an index miss.
+        for index in range(10):
+            self.store.issue_token(self.create(f"op{index}"), "ci")
+        started = time.monotonic()
+        for _ in range(20):
+            self.assertIsNone(self.store.resolve_token("still-not-a-token"))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0, f"20 unknown tokens took {elapsed:.2f}s")
+
+    def test_a_legacy_row_without_a_lookup_still_resolves(self) -> None:
+        # Rows written before the lookup column existed (migration v1 -> v2)
+        # have no deterministic key and must fall back to the argon2 path
+        # rather than locking their operator out.
+        operator_id = self.create()
+        token, _record = self.store.issue_token(operator_id, "legacy")
+        self.db.execute(
+            "UPDATE api_tokens SET token_lookup = NULL WHERE id = ?", (_record.id,)
+        )
+        self.db.conn.commit()
+        resolved = self.store.resolve_token(token)
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved[1].username, "ada")
+
+    def test_the_stored_lookup_is_not_the_token(self) -> None:
+        operator_id = self.create()
+        token, record = self.store.issue_token(operator_id, "ci")
+        row = self.db.query_one(
+            "SELECT token_lookup FROM api_tokens WHERE id = ?", (record.id,)
+        )
+        self.assertNotIn(token, row["token_lookup"])
+        self.assertEqual(row["token_lookup"], token_lookup_key(token))
 
     def test_deleting_an_operator_removes_its_tokens(self) -> None:
         operator_id = self.create()

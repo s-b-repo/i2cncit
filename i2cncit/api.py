@@ -70,9 +70,18 @@ def load_targets(config: Path) -> list[str]:
 
 
 def save_targets(config: Path, targets: list[str]) -> None:
+    """Write the saved-targets file atomically and 0600 from the start.
+
+    The old write_text + chmod left the file briefly world-readable (any C2
+    address an operator saved was exposed for that window) and truncated the
+    file on a crash mid-write. Same helper the roster uses.
+    """
     import json
 
-    config.write_text(json.dumps(targets, indent=2) + "\n", encoding="utf-8")
+    from .storage import atomic_write_text
+
+    config.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(config, json.dumps(targets, indent=2) + "\n")
     config.chmod(0o600)
 
 

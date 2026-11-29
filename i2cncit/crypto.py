@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Protocol
 
-from argon2.low_level import Type, hash_secret
+from argon2.low_level import Type, hash_secret_raw
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -127,8 +127,14 @@ ARGON_PARALLELISM = 4
 
 
 def derive_kek(passphrase: str, salt: bytes) -> bytes:
-    """Derive a key-encryption key from a passphrase and salt."""
-    digest = hash_secret(
+    """Derive a key-encryption key from a passphrase and salt.
+
+    ``hash_secret_raw`` is the point: ``hash_secret`` returns the *encoded PHC
+    string* ("$argon2id$v=19$m=..."), which is 90+ bytes of ASCII, not a key —
+    feeding it to AESGCM raises "key must be 128, 192, or 256 bits". The raw
+    form returns exactly ``hash_len`` bytes.
+    """
+    return hash_secret_raw(
         secret=passphrase.encode("utf-8"),
         salt=salt,
         time_cost=ARGON_TIME_COST,
@@ -137,7 +143,6 @@ def derive_kek(passphrase: str, salt: bytes) -> bytes:
         hash_len=DEK_BYTES,
         type=Type.ID,
     )
-    return bytes(digest)
 
 
 # --------------------------------------------------------------------------
@@ -214,6 +219,10 @@ class KeyManager:
         kek, self._kek_source = master_key_from_env()
         ring = self._store.read()
         passphrase = os.environ.get("C2_MASTER_PASSPHRASE", "")
+        # Minted for every load but only *persisted* when the ring is created;
+        # the passphrase branch below derives from exactly this salt, which is
+        # what makes a later start unwrap the same DEK.
+        salt = secrets.token_bytes(16)
 
         if kek is not None:
             self._kek = kek
@@ -222,8 +231,9 @@ class KeyManager:
             # re-derives the same key across restarts.
             self._kek = derive_kek(passphrase, ring.kek_salt)
         elif ring is None and passphrase.strip():
-            # First run in passphrase mode: mint a salt, then derive.
-            self._kek = derive_kek(passphrase, secrets.token_bytes(16))
+            # First run in passphrase mode: derive from the salt minted above,
+            # which is the salt persisted into the keyring row below.
+            self._kek = derive_kek(passphrase, salt)
         else:
             # No master key configured: seal() refuses, rather than storing
             # secrets in plaintext.
@@ -239,7 +249,7 @@ class KeyManager:
             dek = secrets.token_bytes(DEK_BYTES)
             self._store.create(
                 KeyRing(
-                    kek_salt=secrets.token_bytes(16),
+                    kek_salt=salt,
                     wrapped_dek=seal(self._kek, _b64(dek)),
                     dek_version=1,
                     updated_at=_now(),

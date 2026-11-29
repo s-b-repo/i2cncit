@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import logging
 import os
 import queue
@@ -83,6 +84,61 @@ def auth_headers() -> dict[str, str]:
 def allowed_c2_hosts() -> set[str]:
     raw = os.environ.get("BOT_ALLOWED_C2", "")
     return {h.strip() for h in raw.split(",") if h.strip()}
+
+
+def _peer_ip():
+    """The push request's peer as an ``ipaddress`` object, or ``None``.
+
+    An IPv4-mapped IPv6 form (``::ffff:10.0.0.5``, what a dual-stack socket
+    reports for an IPv4 peer) is normalised to its IPv4 address, so an allowlist
+    entry written as plain IPv4 matches. Without that the entry never matched
+    and the C2 looked like an unauthorised source.
+    """
+    peer = (request.remote_addr or "").strip()
+    if not peer:
+        return None
+    try:
+        addr = ipaddress.ip_address(peer.strip("[]"))
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address):
+        packed = addr.packed
+        if packed[:10] == b"\x00" * 10 and packed[10:12] == b"\xff\xff":
+            return ipaddress.IPv4Address(packed[12:])
+    return addr
+
+
+def _entry_matches(entry: str, peer_ip) -> bool:
+    """Does one allowlist entry cover this peer?
+
+    An entry may carry a port (``10.0.0.5:8080``): the allowlist names a C2,
+    not a socket, so the host part is what is compared.
+    """
+    if not entry:
+        return False
+    host = entry[1:].split("]:", 1)[0] if entry.startswith("[") else entry.split(":", 1)[0]
+    raw = (request.remote_addr or "").strip()
+    if raw and host == raw:
+        return True
+    try:
+        return peer_ip is not None and ipaddress.ip_address(host) == peer_ip
+    except ValueError:
+        return False
+
+
+def check_caller() -> tuple[bool, str]:
+    """A push request is honoured only from an allowed, authenticated C2."""
+    if C2_TOKEN:
+        supplied = request.headers.get("X-Auth-Token", "").strip()
+        header = request.headers.get("Authorization", "")
+        if header[:7].lower() == "bearer ":
+            supplied = header[7:].strip()
+        if not supplied or not _digest_equal(supplied, C2_TOKEN):
+            return False, "bad token"
+    allowed = allowed_c2_hosts()
+    if allowed and not any(_entry_matches(entry, _peer_ip()) for entry in allowed):
+        return False, "source not allowed"
+    return True, ""
 
 
 def bot_id() -> str:
@@ -247,21 +303,6 @@ def _security_headers(response):
     return response
 
 
-def check_caller() -> tuple[bool, str]:
-    """A push request is honoured only from an allowed, authenticated C2."""
-    if C2_TOKEN:
-        supplied = request.headers.get("X-Auth-Token", "").strip()
-        header = request.headers.get("Authorization", "")
-        if header[:7].lower() == "bearer ":
-            supplied = header[7:].strip()
-        if not supplied or not _digest_equal(supplied, C2_TOKEN):
-            return False, "bad token"
-    allowed = allowed_c2_hosts()
-    if allowed and (request.remote_addr or "") not in allowed:
-        return False, "source not allowed"
-    return True, ""
-
-
 def _digest_equal(left: str, right: str) -> bool:
     return hmac.compare_digest(
         hashlib.sha256(left.encode()).hexdigest(),
@@ -298,6 +339,12 @@ def run_from_push():
 
 @app.route("/health")
 def health():
+    # Gated like every other endpoint: /health used to answer for anyone, which
+    # leaked the bot identifier and whether a token is required — exactly the
+    # reconnaissance a push attacker wants before trying tokens.
+    ok, reason = check_caller()
+    if not ok:
+        return jsonify({"error": reason}), 401 if reason == "bad token" else 403
     return jsonify({"botid": BOT_ID, "auth_required": bool(C2_TOKEN)})
 
 

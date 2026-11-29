@@ -32,7 +32,7 @@ from .crypto import KeyManager, KeyRing
 
 LOG = logging.getLogger("i2cncit.db")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_info (
@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     operator_id INTEGER NOT NULL REFERENCES operators(id) ON DELETE CASCADE,
     name        TEXT NOT NULL,
     token_hash  TEXT NOT NULL,           -- argon2id digest, not the token
+    token_lookup TEXT,                   -- sha256 hex: the indexable find key
     prefix      TEXT NOT NULL,           -- first characters, for display only
     role        TEXT NOT NULL DEFAULT 'operator',
     created_at  TEXT NOT NULL,
@@ -149,6 +150,14 @@ CREATE INDEX IF NOT EXISTS idx_posts_board ON forum_posts(board, created_at);
 CREATE INDEX IF NOT EXISTS idx_posts_author ON forum_posts(author);
 CREATE INDEX IF NOT EXISTS idx_posts_seen ON forum_posts(seen_at);
 """
+
+# Indexes that depend on a migrated column: these are created *after* the
+# v1 -> v2 migration has added ``api_tokens.token_lookup``, never inside
+# SCHEMA, where an existing v1 database would fail the executescript before
+# the column exists.
+POST_MIGRATION_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_tokens_lookup ON api_tokens(token_lookup)",
+)
 
 
 class DatabaseError(Exception):
@@ -345,7 +354,12 @@ class Database:
     # -- schema ----------------------------------------------------------
 
     def migrate(self) -> None:
-        """Create the schema if needed. Idempotent and safe to call on start."""
+        """Create the schema if needed. Idempotent and safe to call on start.
+
+        Existing databases are migrated forward in place, because an operator's
+        live C2 has real tokens in this table and a rebuild is not an option:
+        adding a column SQLite does not know is an ``ALTER TABLE`` here.
+        """
         with self._migrate_lock:
             if self._migrated:
                 return
@@ -361,7 +375,39 @@ class Database:
                     (SCHEMA_VERSION, iso(utcnow())),
                 )
                 LOG.info("Created database schema at %s", self.path)
+            elif row[0] < SCHEMA_VERSION:
+                self._migrate_v1_to_v2(conn)
+                conn.execute(
+                    "UPDATE schema_info SET version = ? WHERE id = 1",
+                    (SCHEMA_VERSION,),
+                )
+                LOG.info("Migrated database %s to schema v%d", self.path, SCHEMA_VERSION)
+            # Column-dependent indexes go last: on an existing v1 database the
+            # lookup column does not exist until the migration above runs, and
+            # an index statement inside SCHEMA would abort the executescript.
+            for statement in POST_MIGRATION_INDEXES:
+                conn.execute(statement)
             self._migrated = True
+
+    @staticmethod
+    def _migrate_v1_to_v2(conn) -> None:
+        """v1 -> v2: the indexed token lookup column.
+
+        v1 verified every non-revoked token with argon2 on every request,
+        which made a request with an unknown token cost ~70 ms *per stored
+        token*. v2 keeps the argon2 digest at rest and adds a deterministic
+        sha256 find key, so the common case (unknown token) is an index miss
+        and the rare case (right token) still pays one argon2 verify.
+        """
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(api_tokens)")}
+        if "token_lookup" not in columns:
+            conn.execute("ALTER TABLE api_tokens ADD COLUMN token_lookup TEXT")
+        # Rows written before the column existed have no lookup: derive it from
+        # nothing (the plaintext is gone), so they simply authenticate through
+        # the argon2 fallback path until reissued.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tokens_lookup ON api_tokens(token_lookup)"
+        )
 
     @property
     def exists(self) -> bool:

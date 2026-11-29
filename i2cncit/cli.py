@@ -478,7 +478,11 @@ def dispatch_db(args, stores, settings) -> int:
     if sub == "status":
         return admin.cmd_db_status(stores)
     if sub == "init":
-        return admin.cmd_db_init(stores, settings)
+        # cmd_db_init(settings): one argument. (The early interception at the
+        # top of main() means this branch is normally unreachable, but the
+        # signature it called was wrong, so any refactor that routed here
+        # raised TypeError instead of initialising.)
+        return admin.cmd_db_init(settings)
     if sub == "rotate-master":
         return admin.cmd_db_rotate_master(stores, admin.resolve_key(args))
     if sub == "rotate-dek":

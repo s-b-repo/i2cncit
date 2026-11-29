@@ -259,8 +259,8 @@ def create_app(
         return jsonify({"records": services.audit.tail(max(1, min(limit, 500)))})
 
     @app.route("/heartbeat")
-    @auth_mod.require_auth
     @rate_limited(services.poll_limit, "heartbeat")
+    @auth_mod.require_auth
     def heartbeat_route():
         allowed, denied = services.scope.classify(services.roster.merged())
         alive = services.bots.scan_alive(allowed)
@@ -273,8 +273,8 @@ def create_app(
         return jsonify({"alive": alive, "count": len(alive), "out_of_scope": denied})
 
     @app.route("/getcmd/<botid>")
-    @auth_mod.require_auth
     @rate_limited(services.poll_limit, "getcmd")
+    @auth_mod.require_auth
     def get_cmd(botid: str):
         try:
             bot_id = normalize_identifier(botid, "botid")
@@ -314,8 +314,8 @@ def create_app(
         )
 
     @app.route("/register", methods=["POST"])
-    @auth_mod.require_auth
     @rate_limited(services.poll_limit, "register")
+    @auth_mod.require_auth
     def register_route():
         body = json_body()
         try:
@@ -371,8 +371,8 @@ def create_app(
         return services.scope.decide(bot_id)
 
     @app.route("/sendcmd", methods=["POST"])
-    @auth_mod.require_auth
     @rate_limited(services.command_limit, "sendcmd")
+    @auth_mod.require_auth
     def send_cmd():
         body = json_body()
         try:
@@ -408,8 +408,8 @@ def create_app(
         return jsonify({"status": "Command set.", "botid": bot_id})
 
     @app.route("/runall", methods=["POST"])
-    @auth_mod.require_auth
     @rate_limited(services.command_limit, "runall")
+    @auth_mod.require_auth
     def runall():
         try:
             cmd = normalize_command(
@@ -430,8 +430,8 @@ def create_app(
         )
 
     @app.route("/broadcast", methods=["POST"])
-    @auth_mod.require_auth
     @rate_limited(services.command_limit, "broadcast")
+    @auth_mod.require_auth
     def broadcast_cmd():
         try:
             cmd = normalize_command(
@@ -458,8 +458,8 @@ def create_app(
         )
 
     @app.route("/clearcmd", methods=["POST"])
-    @auth_mod.require_auth
     @rate_limited(services.command_limit, "clearcmd")
+    @auth_mod.require_auth
     def clear_cmd():
         body = json_body()
         target = body.get("botid") or BROADCAST_KEY
@@ -503,12 +503,21 @@ def create_app(
         except ForumError as exc:
             return jsonify({"error": str(exc)}), 400
         since = request.args.get("since", "")
-        posts = services.forum.board_posts(name, since_hash=since)
+        # Honour the caller's limit: a syncing peer asks for a batch size (the
+        # federation client sends limit=500), and ignoring it capped every pull
+        # at the store's 200 default, so a board's tail past 200 posts could
+        # never be served. Clamped to the store's own maximum.
+        try:
+            limit = int(request.args.get("limit", "500"))
+        except ValueError:
+            limit = 500
+        limit = max(1, min(limit, 1000))
+        posts = services.forum.board_posts(name, limit=limit, since_hash=since)
         return jsonify({"board": name, "posts": posts})
 
     @app.route("/forum/posts", methods=["POST"])
-    @auth_mod.require_auth
     @rate_limited(services.command_limit, "forum-post")
+    @auth_mod.require_auth
     def forum_post():
         """Author a post as one of the identities this node holds.
 
@@ -569,8 +578,8 @@ def create_app(
         return jsonify({"follows": services.forum.follows()})
 
     @app.route("/forum/sync", methods=["POST"])
-    @auth_mod.require_auth
     @rate_limited(services.command_limit, "forum-sync")
+    @auth_mod.require_auth
     def forum_sync():
         """Pull from every configured peer now, instead of waiting for the loop."""
         if services.forum is None:
@@ -663,11 +672,20 @@ def registration_address(body: dict[str, Any], services: Services) -> str | None
     return host if port == 80 else f"{host}:{port}"
 
 
+MAGNET_FILE_MAX_BYTES = 1024 * 1024  # 1 MiB of magnet links is ~16k entries
+
+
 def parse_magnets(services: Services) -> list[str]:
-    """Magnet links from the configured file, de-duplicated, capped in length."""
+    """Magnet links from the configured file, de-duplicated, capped in length.
+
+    Only the first ``MAGNET_FILE_MAX_BYTES`` are read: the sync loop runs this
+    every pass, and an unbounded read of a file an operator (or a shared drive)
+    can inflate turns a passive file into a memory/CPU cost per interval.
+    """
     path = services.settings.magnet_file
     try:
-        raw = path.read_text(encoding="utf-8")
+        with open(path, "rb") as handle:
+            raw = handle.read(MAGNET_FILE_MAX_BYTES).decode("utf-8", "replace")
     except OSError:
         return []
     magnets: list[str] = []
@@ -741,6 +759,8 @@ def sync_forum(services: Services) -> dict[str, Any]:
                 difficulty=difficulty,
                 i2p_proxy=services.settings.i2p_http_proxy,
                 token=services.settings.token,
+                allow_private=services.settings.allow_private_targets,
+                allowed_ports=services.settings.allowed_ports,
             )
         except FederationError as exc:
             summary["errors"].append(f"{peer['address']}: {exc}")
@@ -772,6 +792,12 @@ def sync_loop(services: Services) -> None:
             for magnet in parse_magnets(services):
                 if magnet in services.i2p.added():
                     continue
+                if services.i2p.cooling_down():
+                    # A router that just failed is not retried magnet by
+                    # magnet on every pass: one cooldown covers the whole set,
+                    # so a dead router costs one failure, not N timeouts.
+                    LOG.debug("i2p router cooling down; skipping magnet pass")
+                    break
                 result = services.i2p.add_magnet(magnet)
                 if result.ok:
                     LOG.info("Added torrent: %s", magnet)

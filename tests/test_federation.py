@@ -24,9 +24,26 @@ from i2cncit.config import Settings
 from i2cncit.crypto import generate_master_key
 from i2cncit.forum import generate_identity
 from i2cncit.forum_federation import FederationError, sync_peer
+from i2cncit.validation import split_host_port
 
 _TMP = tempfile.TemporaryDirectory(prefix="i2cncit-fed-")
 BASE = Path(_TMP.name)
+
+def _fixture_ports(*peers: dict) -> frozenset[int]:
+    """Ports the loopback fixtures listen on.
+
+    The federation URL builder now enforces the outbound-URL policy, so the
+    test must opt in the same way a lab deployment does
+    (C2_ALLOW_PRIVATE_TARGETS=1) and name the peer's own port in
+    C2_ALLOWED_PORTS — otherwise every loopback fixture is refused.
+    """
+    ports = {80, 8080}
+    for peer in peers:
+        _host, port = split_host_port(str(peer.get("address", "")))
+        if port:
+            ports.add(port)
+    return frozenset(ports)
+
 
 TOKEN = "federation-test-token"
 MASTER = generate_master_key()
@@ -99,12 +116,15 @@ class FederationFixture(unittest.TestCase):
         return self.b.forum.get_peer(self.a_addr)
 
     def sync(self, **kw):
+        peer = self.add_peer(**kw)
         return sync_peer(
             self.b.forum,
-            self.add_peer(**kw),
+            peer,
             difficulty=DIFFICULTY,
             i2p_proxy="http://127.0.0.1:4444",
             token=TOKEN,
+            allow_private=True,      # loopback fixture, as in a lab deployment
+            allowed_ports=_fixture_ports(peer),
         )
 
 
@@ -154,12 +174,15 @@ class TwoNodeSyncTests(FederationFixture):
         self.post("an unsolicited finding")
         self.b.forum.add_peer(self.a_addr, boards="eng-1", auto_sync=True)
         # No follow and no explicit author list: nothing is accepted.
+        peer = self.b.forum.get_peer(self.a_addr)
         summary = sync_peer(
             self.b.forum,
-            self.b.forum.get_peer(self.a_addr),
+            peer,
             difficulty=DIFFICULTY,
             i2p_proxy="http://127.0.0.1:4444",
             token=TOKEN,
+            allow_private=True,      # loopback fixture, as in a lab deployment
+            allowed_ports=_fixture_ports(peer),
         )
         self.assertEqual(summary["accepted"], 0)
         self.assertEqual(self.b.forum.count_posts("eng-1"), 0)
@@ -186,6 +209,83 @@ class TwoNodeSyncTests(FederationFixture):
         summary = self.sync(boards="eng-1", auto_sync=True)
         self.assertEqual(summary["accepted"], 0)
         self.assertEqual(self.b.forum.count_posts("eng-2"), 0)
+
+
+from i2cncit import forum_federation
+from i2cncit.forum_federation import FederationError, fetch_posts, peer_url
+
+
+class PeerUrlPolicyTests(unittest.TestCase):
+    """A clearnet peer goes through the same outbound-URL policy as a bot."""
+
+    def test_a_private_peer_address_is_refused_unless_allowed(self) -> None:
+        with self.assertRaises(FederationError):
+            peer_url({"address": "10.1.2.3"}, "/forum/boards")
+        with self.assertRaises(FederationError):
+            peer_url({"address": "169.254.169.254"}, "/forum/boards")
+        with self.assertRaises(FederationError):
+            peer_url({"address": "localhost"}, "/forum/boards")
+        # A lab deployment opts in, the same way bots do.
+        url = peer_url(
+            {"address": "127.0.0.1:9999"},
+            "/forum/boards",
+            allow_private=True,
+            allowed_ports=frozenset({9999}),
+        )
+        self.assertEqual(url, "http://127.0.0.1:9999/forum/boards")
+
+    def test_a_port_outside_the_allowed_set_is_refused(self) -> None:
+        with self.assertRaises(FederationError):
+            peer_url(
+                {"address": "203.0.113.9:9999"},
+                "/forum/boards",
+                allowed_ports=frozenset({80, 8080}),
+            )
+
+    def test_an_i2p_peer_keeps_its_destination_form(self) -> None:
+        url = peer_url({"address": "peer.b32.i2p"}, "/forum/boards")
+        self.assertEqual(url, "http://peer.b32.i2p/forum/boards")
+
+    def test_a_hostname_with_no_host_is_refused(self) -> None:
+        with self.assertRaises(FederationError):
+            peer_url({"address": ":8080"}, "/forum/boards")
+
+    def test_a_board_name_cannot_rewrite_the_path(self) -> None:
+        # The board list is the peer's own answer, so a name of "../../admin"
+        # must not become a path traversal on the peer origin.
+        seen: list[str] = []
+
+        class _Capture:
+            status_code = 200
+            headers = {"Content-Type": "application/json"}
+
+            def iter_content(self, chunk_size=8192):
+                yield b'{"posts": []}'
+
+            def close(self):
+                pass
+
+        def fake_get(url, **kwargs):
+            seen.append(url)
+            return _Capture()
+
+        original = forum_federation.requests.get
+        forum_federation.requests.get = fake_get
+        try:
+            fetch_posts(
+                {"address": "peer.b32.i2p"},
+                "../../admin",
+                "",
+                "http://127.0.0.1:4444",
+                "",
+            )
+        finally:
+            forum_federation.requests.get = original
+        self.assertEqual(len(seen), 1)
+        url = seen[0]
+        self.assertIn("/forum/boards/", url)
+        self.assertNotIn("../../", url.split("?", 1)[0])
+        self.assertIn("%2F", url)  # the slashes arrived percent-encoded
 
 
 class PeerEndpointTests(FederationFixture):
@@ -239,6 +339,8 @@ class PeerEndpointTests(FederationFixture):
                 difficulty=DIFFICULTY,
                 i2p_proxy="http://127.0.0.1:4444",
                 token=TOKEN,
+                allow_private=True,
+                allowed_ports=frozenset({80, 8080, 1}),
             )
 
     def test_a_wrong_token_is_refused(self) -> None:
@@ -246,12 +348,15 @@ class PeerEndpointTests(FederationFixture):
         self.b.forum.add_follow(self.address)
         self.b.forum.add_peer(self.a_addr, boards="eng-1", auto_sync=True)
         with self.assertRaises(FederationError):
+            peer = self.b.forum.get_peer(self.a_addr)
             sync_peer(
                 self.b.forum,
-                self.b.forum.get_peer(self.a_addr),
+                peer,
                 difficulty=DIFFICULTY,
                 i2p_proxy="http://127.0.0.1:4444",
                 token="not-the-token",
+                allow_private=True,
+                allowed_ports=_fixture_ports(peer),
             )
 
 
