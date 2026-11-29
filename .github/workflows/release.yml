@@ -16,12 +16,15 @@ on:
         type: string
         default: ""
 
+# The release job needs write access, so the callee keeps `secrets: inherit`
+# (documented, not silent): both caller and callee are this org's own workflows,
+# and the reusable ref is pinned by SHA so the callee cannot change under us.
 permissions:
   contents: write
 
 jobs:
   release:
-    uses: s-b-repo/ci-automation/.github/workflows/_reuse-release.yml@main
+    uses: s-b-repo/ci-automation/.github/workflows/_reuse-release.yml@259fbc757a1685db9c776ea64c530df442232d6a # s-b-repo/ci-automation@main as of 2026-11-29
     with:
       release_as: ${{ inputs.release_as || 'auto' }}
       explicit_version: ${{ inputs.explicit_version || '' }}

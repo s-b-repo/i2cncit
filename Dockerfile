@@ -16,7 +16,10 @@
 #
 # Note the bind address: 127.0.0.1 on the host, not 0.0.0.0. See docs/DEPLOY.md.
 
-FROM python:3.12-slim-bookworm AS base
+# Digest-pinned base image (supply-chain audit F12): a moving multi-arch tag
+# can change under a rebuild without review. Dependabot (docker ecosystem, see
+# .github/dependabot.yml) opens the PR when a newer digest is available.
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS base
 
 # Curl is the documented health probe. Tini reaps children so the supervisor
 # does not accumulate zombies across a long engagement.
