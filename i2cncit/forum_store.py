@@ -215,7 +215,7 @@ class ForumStore:
     ) -> list[dict]:
         """Posts on a board, oldest first, skipping ones a caller already has."""
         rows = self.db.query_all(
-            "SELECT * FROM forum_posts WHERE board = ? ORDER BY created_at, hash",
+            "SELECT * FROM forum_posts WHERE board = ? ORDER BY created_at, rowid",
             (board,),
         )
         posts = [dict(row) for row in rows]

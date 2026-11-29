@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from i2cncit.app import create_app, registration_address
 from i2cncit.config import Settings
+from i2cncit.crypto import generate_master_key
 from i2cncit.errors import ConfigError
+from i2cncit.forum import generate_identity
+from i2cncit.operators import OperatorStore
 from i2cncit.scope import EngagementScope
 
 # Silence the framework's WARNING output during the suite. This lives here
@@ -461,6 +465,72 @@ class RateLimitTests(Base):
             )
         self.assertEqual(response.status_code, 429)
         self.assertIn("Retry-After", response.headers)
+
+    def test_unauthenticated_floods_are_limited_too(self) -> None:
+        # The limiter used to sit *inside* require_auth, so every 401 was free:
+        # an attacker without a token could drive the limiters' key growth and
+        # the argon2 verification of each request without ever being counted.
+        limit = self.services.settings.command_rate_limit + 3
+        statuses = [
+            self.client.post("/sendcmd", json={"botid": "10.0.0.5", "cmd": "x"}).status_code
+            for _ in range(limit)
+        ]
+        self.assertEqual(statuses.count(401), limit - 3)
+        self.assertEqual(statuses.count(429), 3)
+
+
+class ForumApiTests(Base):
+    """The board API: pagination and the per-peer federation policy."""
+
+    def setUp(self) -> None:
+        # The master key must be set *before* the app is built: the database
+        # (and its keyring) is opened during super().setUp(), and a key that
+        # changes afterwards cannot unwrap the DEK that was just stored.
+        # Save and restore rather than pop: other test modules install their
+        # own key at import time, and removing it breaks them.
+        self._saved_master = os.environ.get("C2_MASTER_KEY")
+        os.environ["C2_MASTER_KEY"] = generate_master_key()
+        super().setUp()
+        # Sealing an identity secret needs a data key, exactly like a
+        # deployment: with the key set above the services already have one.
+        address, secret = generate_identity()
+        self._author = address
+        self.services.forum.add_identity(address, "tester", secret)
+
+    def tearDown(self) -> None:
+        if self._saved_master is None:
+            os.environ.pop("C2_MASTER_KEY", None)
+        else:
+            os.environ["C2_MASTER_KEY"] = self._saved_master
+        super().tearDown()
+
+    def _seed(self, count: int) -> None:
+        for index in range(count):
+            self.services.forum.author_post(
+                f"finding {index}", self._author, board="perf", difficulty=0
+            )
+
+    def test_the_board_endpoint_honours_the_limit_parameter(self) -> None:
+        # The federation client asks for limit=500; the route used to ignore it
+        # and answer with the store's 200 default, so a board's tail past 200
+        # posts could never be pulled by anybody.
+        self._seed(250)
+        response = self.client.get(
+            "/forum/boards/perf?limit=500", headers=AUTH
+        )
+        posts = response.get_json()["posts"]
+        self.assertEqual(len(posts), 250)
+
+    def test_the_limit_is_clamped(self) -> None:
+        self._seed(5)
+        body = self.client.get(
+            "/forum/boards/perf?limit=99999", headers=AUTH
+        ).get_json()["posts"]
+        self.assertEqual(len(body), 5)
+        zero = self.client.get(
+            "/forum/boards/perf?limit=0", headers=AUTH
+        ).get_json()["posts"]
+        self.assertEqual(len(zero), 1)
 
 
 class ConfigValidationTests(unittest.TestCase):

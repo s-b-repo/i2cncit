@@ -54,6 +54,30 @@ class RosterStoreTests(unittest.TestCase):
         )
         self.assertEqual(self.store.merged(), ["8.8.8.8", "host.local"])
 
+    def test_an_over_capacity_roster_is_not_persisted_truncated(self) -> None:
+        # The cap used to cut the merged view down to the first N entries and
+        # the sync loop wrote that view back, deleting every bot past the cut
+        # from bots.txt. Now persist() refuses instead.
+        many = ROOT / f"case-cap-{self.id().rsplit('.', 1)[-1]}"
+        store = roster(many)
+        (store.shared_dir / "peer.txt").write_text(
+            "".join(f"10.0.{i // 256}.{i % 256}\n" for i in range(150)),
+            encoding="utf-8",
+        )
+        merged = store.merged()
+        self.assertEqual(len(merged), store.max_entries)  # the view is capped
+        self.assertTrue(store.over_capacity)
+        before = store.bot_file.read_text(encoding="utf-8")
+        self.assertFalse(store.persist(merged))  # ... and NOT written back
+        self.assertEqual(store.bot_file.read_text(encoding="utf-8"), before)
+        for path in many.iterdir():
+            if path.is_dir():
+                for child in path.iterdir():
+                    child.unlink()
+                path.rmdir()
+            else:
+                path.unlink()
+
     def test_invalid_entries_are_dropped(self) -> None:
         (self.store.shared_dir / "peer.txt").write_text(
             "8.8.8.8\nhas space\n../etc/passwd\n@\n", encoding="utf-8"

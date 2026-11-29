@@ -48,13 +48,27 @@ def _write_lock_for(path: Path) -> threading.Lock:
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    """Write ``text`` to ``path`` atomically (temp file + ``os.replace``)."""
+    """Write ``text`` to ``path`` atomically (temp file + fsync + ``os.replace``).
+
+    The fsync pair is what makes the rename durable: without flushing the temp
+    file *and* the directory, a power loss can leave a renamed-but-empty roster
+    or command file (SQLite gets the same treatment via ``synchronous=FULL`` in
+    :mod:`i2cncit.db`, so the files should not be the weak link).
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     with _write_lock_for(path):
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         try:
-            tmp.write_text(text, encoding="utf-8")
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp, path)
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         except OSError:
             with suppress(OSError):
                 tmp.unlink()
@@ -155,6 +169,10 @@ class RosterStore:
         self.max_line = max_line
         self._lock = threading.RLock()
         self._cache: tuple[Any, list[str]] | None = None
+        # True once merged() has seen more entries than max_entries: persist()
+        # then refuses to rewrite bots.txt, because writing the truncated view
+        # would delete every entry past the cut.
+        self.over_capacity = False
 
     # -- inputs ----------------------------------------------------------
 
@@ -201,11 +219,21 @@ class RosterStore:
                 _valid_entries(iter_lines(path, self.max_shared_file, self.max_line))
             )
         if len(bots) > self.max_entries:
-            LOG.warning(
-                "Roster truncated to %d entries (had %d)", self.max_entries, len(bots)
+            # Never silently drop bots: a truncated view that is later persisted
+            # rewrites bots.txt to an arbitrary alphabetically-first subset,
+            # deleting real registrations. The cap still bounds the *view*, and
+            # the operator is told loudly that the roster is over it.
+            LOG.error(
+                "Roster over C2_MAX_BOTS: %d entries, showing %d — raise "
+                "C2_MAX_BOTS or trim the shared rosters; the file will NOT be "
+                "rewritten with a truncated list.",
+                len(bots),
+                self.max_entries,
             )
-            bots = set(sorted(bots)[: self.max_entries])
-        result = sorted(bots)
+            self.over_capacity = True
+        else:
+            self.over_capacity = False
+        result = sorted(bots)[: self.max_entries]
 
         with self._lock:
             self._cache = (signature, result)
@@ -226,7 +254,19 @@ class RosterStore:
     # -- writes ----------------------------------------------------------
 
     def persist(self, bots: Iterable[str]) -> bool:
-        """Write the merged roster. ``True`` when the file actually changed."""
+        """Write the merged roster. ``True`` when the file actually changed.
+
+        Refuses while the roster is over ``max_entries``: the only caller that
+        could truncate is the sync loop handing over ``merged()``, and writing
+        that view back would delete every bot past the cap from bots.txt.
+        """
+        if self.over_capacity:
+            LOG.error(
+                "Refusing to persist a truncated roster to %s (over "
+                "C2_MAX_BOTS); raising C2_MAX_BOTS is the fix.",
+                self.bot_file.name,
+            )
+            return False
         cleaned = sorted(_valid_entries(bots))
         with self._lock:
             if cleaned == sorted(self.local()):

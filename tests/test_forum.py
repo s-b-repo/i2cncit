@@ -25,6 +25,7 @@ from i2cncit.crypto import KeyManager, generate_master_key
 from i2cncit.db import Database
 from i2cncit.forum import generate_identity
 from i2cncit.forum_federation import FederationError, sync_peer
+from i2cncit.validation import split_host_port
 from i2cncit.forum_store import ForumStore, ForumStoreError
 
 _TMP = tempfile.TemporaryDirectory(prefix="i2cncit-forum-")
@@ -106,6 +107,22 @@ def build_app(**overrides):
 # two real servers, so federation is exercised over HTTP
 # --------------------------------------------------------------------------
 
+def _fixture_ports(*peers: dict) -> frozenset[int]:
+    """Ports the loopback fixtures listen on.
+
+    The federation URL builder now enforces the outbound-URL policy, so the
+    test must opt in the same way a lab deployment does
+    (C2_ALLOW_PRIVATE_TARGETS=1) and name the peer's own port in
+    C2_ALLOWED_PORTS — otherwise every loopback fixture is refused.
+    """
+    ports = {80, 8080}
+    for peer in peers:
+        _host, port = split_host_port(str(peer.get("address", "")))
+        if port:
+            ports.add(port)
+    return frozenset(ports)
+
+
 TOKEN = "federation-test-token"
 MASTER = generate_master_key()
 DIFFICULTY = 8
@@ -175,12 +192,15 @@ class FederationFixture(unittest.TestCase):
         return self.b.forum.get_peer(self.a_addr)
 
     def sync(self, **kw):
+        peer = self.add_peer(**kw)
         return sync_peer(
             self.b.forum,
-            self.add_peer(**kw),
+            peer,
             difficulty=DIFFICULTY,
             i2p_proxy="http://127.0.0.1:4444",
             token=TOKEN,
+            allow_private=True,      # loopback fixture, as in a lab deployment
+            allowed_ports=_fixture_ports(peer),
         )
 
 
@@ -410,9 +430,13 @@ class FederationGateTests(unittest.TestCase):
 
     def test_an_underpaid_post_is_refused(self) -> None:
         # A followed author who did not pay enough: the work check must be what
-        # refuses it, not the author check.
+        # refuses it, not the author check. The margin has to be wide enough
+        # that the post we solved cannot pass by luck: at DIFFICULTY a post
+        # already satisfies D+4 with probability 1/16, which made this test
+        # fail roughly one run in sixteen.
+        post = self.post(self.secret, "eng-1")
         result = self.store.ingest(
-            [self.post(self.secret, "eng-1")], peer=self.peer, difficulty=DIFFICULTY + 4
+            [post], peer=self.peer, difficulty=DIFFICULTY + 12
         )
         self.assertEqual(result["accepted"], [])
         self.assertIn("proof of work", result["refused"][0]["reason"])
@@ -496,12 +520,15 @@ class TwoNodeSyncTests(FederationFixture):
     def test_a_node_without_the_follow_refuses_the_post(self) -> None:
         self.post("an unsolicited finding")
         self.b.forum.add_peer(self.a_addr, boards="eng-1", auto_sync=True)
+        peer = self.b.forum.get_peer(self.a_addr)
         summary = sync_peer(
             self.b.forum,
-            self.b.forum.get_peer(self.a_addr),
+            peer,
             difficulty=DIFFICULTY,
             i2p_proxy="http://127.0.0.1:4444",
             token=TOKEN,
+            allow_private=True,      # loopback fixture, as in a lab deployment
+            allowed_ports=_fixture_ports(peer),
         )
         self.assertEqual(summary["accepted"], 0)
         self.assertEqual(self.b.forum.count_posts("eng-1"), 0)
@@ -576,6 +603,8 @@ class PeerEndpointTests(FederationFixture):
                 difficulty=DIFFICULTY,
                 i2p_proxy="http://127.0.0.1:4444",
                 token=TOKEN,
+                allow_private=True,
+                allowed_ports=frozenset({80, 8080, 1}),
             )
 
     def test_a_wrong_token_is_refused(self) -> None:
@@ -583,12 +612,15 @@ class PeerEndpointTests(FederationFixture):
         self.b.forum.add_follow(self.address)
         self.b.forum.add_peer(self.a_addr, boards="eng-1", auto_sync=True)
         with self.assertRaises(FederationError):
+            peer = self.b.forum.get_peer(self.a_addr)
             sync_peer(
                 self.b.forum,
-                self.b.forum.get_peer(self.a_addr),
+                peer,
                 difficulty=DIFFICULTY,
                 i2p_proxy="http://127.0.0.1:4444",
                 token="not-the-token",
+                allow_private=True,
+                allowed_ports=_fixture_ports(peer),
             )
 
 

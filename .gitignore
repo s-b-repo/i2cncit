@@ -8,6 +8,10 @@ __pycache__/
 
 # --- Engagement / operator state: never commit any of this -----------------
 
+# .env holds C2_TOKEN, C2_MASTER_KEY and C2_SECRET_KEY. Filled from
+# .env.example on each host; a committed .env is a leaked C2.
+.env
+
 # c2_ips.json holds the addresses of your own C2 servers.
 c2_ips.json
 
@@ -23,6 +27,7 @@ audit.log
 i2cncit.db
 i2cncit.db-wal
 i2cncit.db-shm
+i2cncit.db.*
 backup.db
 
 # Peer rosters downloaded from torrents, and any local overrides.
