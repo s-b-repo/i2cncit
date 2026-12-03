@@ -1,6 +1,9 @@
 name: CI
 # Thin caller — the CI logic (lint + build + test + coverage + security) lives in
-# s-b-repo/ci-automation (_reuse-ci-python.yml), so improvements there apply here automatically.
+# s-b-repo/ci-automation (_reuse-ci-python.yml), so improvements there apply here
+# automatically. Pinned by commit SHA (supply-chain audit F10): a mutable @main
+# ref lets the callee change under this repo without review; update the SHA
+# deliberately, with the version noted next to it (s-b-repo/ci-automation@main as of 2026-11-29).
 on:
   push:
     branches: [main]
@@ -9,6 +12,8 @@ on:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+permissions:
+  contents: read
 jobs:
   ci:
-    uses: s-b-repo/ci-automation/.github/workflows/_reuse-ci-python.yml@main
+    uses: s-b-repo/ci-automation/.github/workflows/_reuse-ci-python.yml@259fbc757a1685db9c776ea64c530df442232d6a # s-b-repo/ci-automation@main as of 2026-11-29

@@ -11,4 +11,4 @@ permissions:
 
 jobs:
   release:
-    uses: s-b-repo/release-automation/.github/workflows/release.yml@v1
+    uses: s-b-repo/release-automation/.github/workflows/release.yml@af4eab1ada8d7d9afbf67b822fe790fb43b0d779 # s-b-repo/release-automation@v1 as of 2026-11-29 (pinned: mutable tag)

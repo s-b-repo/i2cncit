@@ -4,3 +4,13 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+  # supply-chain audit F12: the python deps and the container base image were
+  # never auto-updated
+  - package-ecosystem: "pip"
+    directory: "/ufonet"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"

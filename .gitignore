@@ -1,0 +1,39 @@
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+__pycache__/
+*.py[cod]
+
+# --- Engagement / operator state: never commit any of this -----------------
+
+# .env holds C2_TOKEN, C2_MASTER_KEY and C2_SECRET_KEY. Filled from
+# .env.example on each host; a committed .env is a leaked C2.
+.env
+
+# c2_ips.json holds the addresses of your own C2 servers.
+c2_ips.json
+
+# scope.json names the client, the authorised targets and the person who
+# signed off on the engagement. It is client data, not source code.
+scope.json
+
+# The audit trail records what was run against which host.
+audit.log
+
+# The operator database: tokens, sessions, 2FA secrets, forum posts. Created in
+# the working directory when the server runs without the volume layout.
+i2cncit.db
+i2cncit.db-wal
+i2cncit.db-shm
+i2cncit.db.*
+backup.db
+
+# Peer rosters downloaded from torrents, and any local overrides.
+shared_bots/*.part
+magnet_links.txt
+
+# Local TLS material.
+*.pem
+*.key
