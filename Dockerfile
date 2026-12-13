@@ -19,7 +19,7 @@
 # Digest-pinned base image (supply-chain audit F12): a moving multi-arch tag
 # can change under a rebuild without review. Dependabot (docker ecosystem, see
 # .github/dependabot.yml) opens the PR when a newer digest is available.
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS base
+FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS base
 
 # Curl is the documented health probe. Tini reaps children so the supervisor
 # does not accumulate zombies across a long engagement.
