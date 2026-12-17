@@ -16,4 +16,4 @@ permissions:
   contents: read
 jobs:
   ci:
-    uses: s-b-repo/ci-automation/.github/workflows/_reuse-ci-python.yml@56bf4bfd95bcaa2ebdb29824ad2196a8d69f8df1 # s-b-repo/ci-automation@main as of 2026-11-29
+    uses: s-b-repo/ci-automation/.github/workflows/_reuse-ci-python.yml@b2088e7dcd389f580633b888b1e5dd0ffb87a40c # s-b-repo/ci-automation@main as of 2026-11-29
